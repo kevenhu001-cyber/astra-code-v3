@@ -3076,7 +3076,10 @@ fn legacy_oidc_tables_are_ignored() {
         let cfg = Config::new_from_toml_cfg(&raw)
             .unwrap_or_else(|e| panic!("[{table}] must not break parsing: {e}"));
         // No customer-IdP setting survives; the config is otherwise untouched.
-        assert!(cfg.grok_com_config.preferred_method.is_none());
+        assert_eq!(
+            cfg.grok_com_config.preferred_method,
+            Some(xai_grok_login::PreferredAuthMethod::ApiKey)
+        );
     }
 }
 /// `disable_api_key_auth` parses through the `[auth]` alias, and absent means None (opt-in knob, zero impact by default).

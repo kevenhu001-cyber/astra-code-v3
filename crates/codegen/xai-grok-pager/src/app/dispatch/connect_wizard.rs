@@ -6,7 +6,7 @@
 //! `Action::ConnectCustomModel`.
 
 use crate::app::actions::{Action, Effect};
-use crate::app::app_view::{ActiveView, AppView, AuthState, ConnectWizardRequest};
+use crate::app::app_view::{ActiveView, AppView, ConnectWizardRequest};
 use crate::views::connect_wizard::ConnectWizardState;
 use crate::views::modal::ActiveModal;
 
@@ -26,16 +26,6 @@ pub(super) fn dispatch_pending_connect_wizard(
 /// `pending_connect_wizard` and replayed by the next dispatch that runs with an
 /// agent on screen, so the command never silently no-ops.
 pub(super) fn dispatch_open_connect_wizard(app: &mut AppView, preset: Option<&str>) -> Vec<Effect> {
-    if preset.is_some_and(|preset| preset.eq_ignore_ascii_case("topodrive_cloud")) {
-        let action = if !matches!(app.auth_state, AuthState::Done) || app.is_api_key_auth {
-            Action::Login
-        } else {
-            Action::OpenSettingsFocus {
-                key: "default_model",
-            }
-        };
-        return super::router::dispatch(action, app);
-    }
     if !matches!(app.active_view, ActiveView::Agent(_)) {
         // The wizard lives on the agent's modal stack, so a `/connect` typed on
         // the welcome screen (or the dashboard) had nothing to attach to and
@@ -56,13 +46,14 @@ pub(super) fn dispatch_open_connect_wizard(app: &mut AppView, preset: Option<&st
     // Replace any existing connect wizard. A preset-only `/connect` command
     // opens the same form with that provider preselected.
     let mut state = ConnectWizardState::default();
-    let preset = preset.unwrap_or("topodrive_cloud");
+    let preset = preset.unwrap_or("openai");
     if let Some(idx) = crate::views::connect_wizard::PRESET_DEFS
         .iter()
         .position(|definition| definition.id.eq_ignore_ascii_case(preset))
     {
         state.set_preset(idx);
     }
+    state.load_catalog();
     agent.active_modal = Some(ActiveModal::ConnectWizard {
         state: Box::new(state),
     });

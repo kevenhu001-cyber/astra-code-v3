@@ -18,6 +18,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
+use super::provider_catalog::{self, CatalogProvider};
 use crate::theme::Theme;
 use crate::views::modal_window::{
     self as mw, ModalSizing, ModalWindowConfig, ModalWindowState, Shortcut,
@@ -98,17 +99,24 @@ pub const PRESET_DEFS: &[ProviderPresetDef] = &[
         injects_think_tags: false,
     },
     ProviderPresetDef {
+        id: "openrouter",
+        label: "OpenRouter",
+        protocol: ProtocolBackend::ChatCompletions,
+        base_url: "https://openrouter.ai/api/v1",
+        injects_think_tags: false,
+    },
+    ProviderPresetDef {
+        id: "xai",
+        label: "xAI",
+        protocol: ProtocolBackend::ChatCompletions,
+        base_url: "https://api.x.ai/v1",
+        injects_think_tags: false,
+    },
+    ProviderPresetDef {
         id: "custom",
         label: "Custom / Other Provider",
         protocol: ProtocolBackend::ChatCompletions,
         base_url: "",
-        injects_think_tags: false,
-    },
-    ProviderPresetDef {
-        id: "topodrive_cloud",
-        label: "Topodrive (account / cloud)",
-        protocol: ProtocolBackend::ChatCompletions,
-        base_url: xai_grok_shell::agent::config::ASTRA_GATEWAY_BASE_URL_DEFAULT,
         injects_think_tags: false,
     },
 ];
@@ -124,6 +132,8 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("xiaomi", "https://api.xiaomimimo.com/v1"),
     ("minimax_cn", "https://api.minimaxi.com/v1"),
     ("zai", "https://api.z.ai/api/paas/v4"),
+    ("openrouter", "https://openrouter.ai/api/v1"),
+    ("xai", "https://api.x.ai/v1"),
     ("custom", ""),
 ];
 
@@ -270,7 +280,6 @@ pub enum WizardOutcome {
     Unhandled,
     Changed,
     Closed,
-    UseCloudCatalog,
     Submitted(ConnectWizardResult),
 }
 
@@ -320,9 +329,7 @@ impl WizardStep {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Provider => {
-                "Up/Down picks a provider, Enter continues, Ctrl+E shows a custom endpoint"
-            }
+            Self::Provider => "Choose a provider · no Astra account needed · Ctrl+E advanced URL",
             Self::ApiKey => {
                 "Paste the key from the provider console, Enter continues (local endpoints can stay empty)"
             }
@@ -340,6 +347,7 @@ pub enum ConnectHitTarget {
     ToggleKeyMask,
     ToggleAdvanced,
     FetchModelsBtn,
+    OpenCatalog,
     SubmitBtn,
     PresetChoice(usize),
     ProtocolChoice(usize),
@@ -389,6 +397,13 @@ pub struct ConnectWizardState {
     pub fetch_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<String>, String>>>,
 
     pub error: String,
+    // Catalog metadata is public, independent from model-provider secrets.
+    catalog: Vec<CatalogProvider>,
+    catalog_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<CatalogProvider>, String>>>,
+    catalog_picker: bool,
+    catalog_status: String,
+    catalog_requested: bool,
+
     pub scroll_offset: usize,
     pub content_area: Option<Rect>,
     pub hit_areas: Vec<ConnectHitArea>,
@@ -438,6 +453,11 @@ impl Clone for ConnectWizardState {
             fetched_models: self.fetched_models.clone(),
             fetch_rx: None,
             error: self.error.clone(),
+            catalog: self.catalog.clone(),
+            catalog_rx: None,
+            catalog_picker: self.catalog_picker,
+            catalog_status: self.catalog_status.clone(),
+            catalog_requested: false,
             scroll_offset: self.scroll_offset,
             content_area: self.content_area,
             hit_areas: Vec::new(),
@@ -474,6 +494,11 @@ impl Default for ConnectWizardState {
             fetched_models: None,
             fetch_rx: None,
             error: String::new(),
+            catalog: Vec::new(),
+            catalog_rx: None,
+            catalog_picker: false,
+            catalog_status: "Ctrl+D browse models.dev providers".into(),
+            catalog_requested: false,
             scroll_offset: 0,
             content_area: None,
             hit_areas: Vec::new(),
@@ -482,8 +507,118 @@ impl Default for ConnectWizardState {
 }
 
 impl ConnectWizardState {
-    pub fn is_cloud(&self) -> bool {
-        self.current_preset_id() == "topodrive_cloud"
+    pub fn load_catalog(&mut self) {
+        if !self.catalog.is_empty() || self.catalog_rx.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.catalog_rx = Some(rx);
+        self.catalog_status = "Loading models.dev · built-in providers available".into();
+        handle.spawn(async move {
+            let _ = tx.send(provider_catalog::fetch().await);
+        });
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(rx) = self.catalog_rx.as_mut() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                Err("Directory request ended".into())
+            }
+        };
+        self.catalog_rx = None;
+        match result {
+            Ok(catalog) => {
+                self.catalog = catalog;
+                self.catalog_status =
+                    format!("Ctrl+D browse {} models.dev providers", self.catalog.len());
+                if self.catalog_requested {
+                    self.open_catalog();
+                }
+            }
+            Err(_) => {
+                self.catalog_status =
+                    "models.dev unavailable · Ctrl+D retry · choose a preset or custom URL".into()
+            }
+        }
+        self.catalog_requested = false;
+    }
+
+    fn open_catalog(&mut self) {
+        if self.catalog.is_empty() {
+            self.catalog_requested = true;
+            self.load_catalog();
+            return;
+        }
+        self.fetch_rx = None;
+        self.is_fetching = false;
+        self.catalog_picker = true;
+        self.mode = ConnectWizardMode::PickingModel {
+            models: self
+                .catalog
+                .iter()
+                .map(CatalogProvider::picker_label)
+                .collect(),
+            selected: 0,
+            filter: String::new(),
+        };
+    }
+
+    fn catalog_models(&self) -> Option<Vec<String>> {
+        self.catalog
+            .iter()
+            .find(|provider| {
+                provider.url.trim_end_matches('/') == self.base_url.trim_end_matches('/')
+                    && provider.protocol == self.protocol
+            })
+            .map(|provider| provider.models.clone())
+    }
+
+    fn choose_picker_value(&mut self, value: String) {
+        if self.catalog_picker {
+            if let Some(provider) = self
+                .catalog
+                .iter()
+                .find(|provider| provider.picker_label() == value)
+                .cloned()
+            {
+                let custom = PRESET_DEFS
+                    .iter()
+                    .position(|preset| preset.id == "custom")
+                    .unwrap_or(0);
+                self.set_preset(custom);
+                self.api_key.clear();
+                self.cursor_key = 0;
+                self.model_id.clear();
+                self.cursor_model = 0;
+                self.model_name.clear();
+                self.cursor_model_name = 0;
+                self.fetch_rx = None;
+                self.is_fetching = false;
+                self.provider_name = provider.label;
+                self.cursor_provider_name = self.provider_name.len();
+                self.base_url = provider.url;
+                self.cursor_url = self.base_url.len();
+                self.protocol = provider.protocol;
+                self.inject_think_tags = provider.injects_think_tags;
+                self.show_advanced = false;
+                self.advance_step();
+            }
+            self.catalog_picker = false;
+        } else {
+            self.model_id = value;
+            self.cursor_model = self.model_id.len();
+            self.model_name.clear();
+            self.cursor_model_name = 0;
+        }
+        self.mode = ConnectWizardMode::Form;
     }
 
     pub fn current_preset_id(&self) -> &'static str {
@@ -492,6 +627,16 @@ impl ConnectWizardState {
 
     pub fn set_preset(&mut self, idx: usize) {
         let idx = idx.min(PRESET_DEFS.len() - 1);
+        if self.preset_idx != idx || self.base_url != PRESET_DEFS[idx].base_url {
+            self.api_key.clear();
+            self.cursor_key = 0;
+            self.model_id.clear();
+            self.cursor_model = 0;
+            self.model_name.clear();
+            self.cursor_model_name = 0;
+            self.fetch_rx = None;
+            self.is_fetching = false;
+        }
         self.preset_idx = idx;
         let def = PRESET_DEFS[idx];
         self.provider_name = def.label.to_string();
@@ -504,12 +649,8 @@ impl ConnectWizardState {
         self.fetched_models = None;
         self.fetch_status = None;
 
-        // If base_url was default or empty, prefill new default
-        let prev_urls: Vec<&str> = PRESET_DEFS.iter().map(|p| p.base_url).collect();
-        if self.base_url.is_empty() || prev_urls.contains(&self.base_url.as_str()) {
-            self.base_url = def.base_url.to_string();
-            self.cursor_url = self.base_url.len();
-        }
+        self.base_url = def.base_url.to_string();
+        self.cursor_url = self.base_url.len();
         self.cursor_provider_name = self.provider_name.len();
         self.error.clear();
     }
@@ -517,9 +658,6 @@ impl ConnectWizardState {
     /// Fields the Tab key walks, in order. Advanced rows only appear once
     /// they are expanded, so the common path stays three fields long.
     pub fn tab_order(&self) -> Vec<Field> {
-        if self.is_cloud() {
-            return vec![Field::Preset, Field::Submit];
-        }
         let mut order = vec![Field::Preset];
         if self.show_advanced {
             order.push(Field::Url);
@@ -538,9 +676,6 @@ impl ConnectWizardState {
     }
 
     pub fn toggle_advanced(&mut self) {
-        if self.is_cloud() {
-            return;
-        }
         self.show_advanced = !self.show_advanced;
         if !self.show_advanced
             && matches!(
@@ -626,6 +761,20 @@ impl ConnectWizardState {
             && !self.api_key.trim().is_empty()
     }
 
+    pub fn paste_text(&mut self, text: &str) {
+        if let ConnectWizardMode::PickingModel {
+            filter, selected, ..
+        } = &mut self.mode
+        {
+            filter.extend(text.chars().filter(|c| !c.is_control()));
+            *selected = 0;
+            return;
+        }
+        for c in text.trim().chars().filter(|c| !c.is_control()) {
+            self.insert_char(c);
+        }
+    }
+
     pub fn insert_char(&mut self, c: char) {
         self.error.clear();
         match self.focused {
@@ -635,6 +784,11 @@ impl ConnectWizardState {
                 self.cursor_provider_name = idx + c.len_utf8();
             }
             Field::Url => {
+                self.api_key.clear();
+                self.cursor_key = 0;
+                self.fetch_rx = None;
+                self.is_fetching = false;
+                self.fetched_models = None;
                 let idx = self.cursor_url.min(self.base_url.len());
                 self.base_url.insert(idx, c);
                 self.cursor_url = idx + c.len_utf8();
@@ -648,10 +802,6 @@ impl ConnectWizardState {
                 let idx = self.cursor_model.min(self.model_id.len());
                 self.model_id.insert(idx, c);
                 self.cursor_model = idx + c.len_utf8();
-                if self.model_name.is_empty() {
-                    self.model_name = self.model_id.clone();
-                    self.cursor_model_name = self.model_name.len();
-                }
             }
             Field::ModelName => {
                 let idx = self.cursor_model_name.min(self.model_name.len());
@@ -678,6 +828,11 @@ impl ConnectWizardState {
                 }
             }
             Field::Url => {
+                self.api_key.clear();
+                self.cursor_key = 0;
+                self.fetch_rx = None;
+                self.is_fetching = false;
+                self.fetched_models = None;
                 if self.cursor_url > 0 && !self.base_url.is_empty() {
                     let idx = self.cursor_url.min(self.base_url.len());
                     let prev_idx = self.base_url[..idx]
@@ -730,11 +885,6 @@ impl ConnectWizardState {
     }
 
     pub fn validate_and_build(&mut self) -> Option<ConnectWizardResult> {
-        if self.is_cloud() {
-            self.error =
-                "Choose a model from your account catalog; no custom provider is saved.".into();
-            return None;
-        }
         let provider = self.current_preset_id().to_string();
         let url = self.base_url.trim().to_string();
         let model_id = self.model_id.trim().to_string();
@@ -757,17 +907,16 @@ impl ConnectWizardState {
             self.cursor_url = self.base_url.len();
             return None;
         }
-        if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
-            self.error = "Base URL must start with http:// or https://".to_string();
+        if !valid_provider_url(&url) {
+            self.error = "Enter a valid HTTP(S) URL without user information, query or fragment."
+                .to_string();
             self.focused = Field::Url;
             self.cursor_url = self.base_url.len();
             return None;
         }
         // Local/loopback endpoints usually run without auth, so an empty key
         // is only an error for a remote provider.
-        let loopback = url.starts_with("http://localhost")
-            || url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://[::1]");
+        let loopback = is_loopback_url(&url);
         if api_key.is_empty() && !loopback {
             self.error = "API key is required.".to_string();
             self.focused = Field::ApiKey;
@@ -779,7 +928,13 @@ impl ConnectWizardState {
             provider,
             model_id,
             display_name,
-            api_key,
+            // Local OpenAI-compatible servers commonly require a nonempty
+            // placeholder in their client config, but no actual secret.
+            api_key: if api_key.is_empty() && loopback {
+                "local".into()
+            } else {
+                api_key
+            },
             base_url: url,
             protocol: self.protocol,
             injects_think_tags: self.inject_think_tags,
@@ -788,6 +943,7 @@ impl ConnectWizardState {
 
     /// Check if background model fetch returned a result.
     pub fn poll_fetch_rx(&mut self) -> bool {
+        self.poll_catalog();
         if let Some(ref mut rx) = self.fetch_rx
             && let Ok(res) = rx.try_recv()
         {
@@ -796,6 +952,7 @@ impl ConnectWizardState {
             match res {
                 Ok(models) => {
                     let count = models.len();
+                    self.catalog_picker = false;
                     self.fetched_models = Some(models.clone());
                     self.fetch_status = Some(format!("Fetched {count} models"));
                     self.mode = ConnectWizardMode::PickingModel {
@@ -806,9 +963,25 @@ impl ConnectWizardState {
                     return true;
                 }
                 Err(e) => {
-                    self.fetch_status = Some(format!("Error: {e}"));
-                    self.error = e;
-                    self.mode = ConnectWizardMode::Form;
+                    if !e.contains("HTTP 401")
+                        && !e.contains("HTTP 403")
+                        && let Some(models) = self.catalog_models()
+                    {
+                        self.fetch_status = Some(
+                            "Live model list unavailable · using models.dev (not verified)".into(),
+                        );
+                        self.fetched_models = Some(models.clone());
+                        self.catalog_picker = false;
+                        self.mode = ConnectWizardMode::PickingModel {
+                            models,
+                            selected: 0,
+                            filter: String::new(),
+                        };
+                    } else {
+                        self.fetch_status = Some(format!("Error: {e}"));
+                        self.error = e;
+                        self.mode = ConnectWizardMode::Form;
+                    }
                     return true;
                 }
             }
@@ -818,10 +991,7 @@ impl ConnectWizardState {
 
     /// Trigger asynchronous upstream model fetch.
     pub fn start_fetch_models(&mut self) {
-        if self.is_cloud() {
-            self.error = "Open Account Models to use the authenticated cloud catalog.".into();
-            return;
-        }
+        self.catalog_picker = false;
         if self.base_url.trim().is_empty() {
             self.error = "Please provide Base URL first to fetch models.".to_string();
             self.focused = Field::Url;
@@ -849,11 +1019,28 @@ impl ConnectWizardState {
                 self.is_fetching = false;
                 self.fetch_rx = None;
                 self.fetch_status = None;
-                self.error = "Model discovery needs an active session; type the model ID instead."
-                    .to_string();
+                self.error = "Model discovery unavailable; type the model ID instead.".to_string();
             }
         }
     }
+}
+
+fn valid_provider_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn is_loopback_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
 }
 
 /// Fetch upstream model list from API.
@@ -862,8 +1049,13 @@ async fn fetch_upstream_models_async(
     api_key: &str,
     protocol: ProtocolBackend,
 ) -> Result<Vec<String>, String> {
+    if !valid_provider_url(base_url) {
+        return Err("Enter a valid provider Base URL first.".into());
+    }
     let client = xai_grok_extra_ca::build_reqwest_client(|builder| {
-        builder.timeout(std::time::Duration::from_secs(10))
+        builder
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
     })
     .map_err(|e| format!("HTTP Client error: {e}"))?;
 
@@ -923,6 +1115,10 @@ async fn fetch_upstream_models_async(
 /// Handle keyboard events for connect wizard.
 pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> WizardOutcome {
     state.poll_fetch_rx();
+    if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        state.open_catalog();
+        return WizardOutcome::Changed;
+    }
 
     // Mode-specific handling
     match &mut state.mode {
@@ -947,9 +1143,6 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
                 let sel = *selected;
                 state.set_preset(sel);
                 state.mode = ConnectWizardMode::Form;
-                if state.is_cloud() {
-                    return WizardOutcome::UseCloudCatalog;
-                }
                 return WizardOutcome::Changed;
             }
             _ => return WizardOutcome::Unhandled,
@@ -986,6 +1179,7 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
         } => match key.code {
             KeyCode::Esc => {
                 state.mode = ConnectWizardMode::Form;
+                state.catalog_picker = false;
                 return WizardOutcome::Changed;
             }
             KeyCode::Up => {
@@ -1024,15 +1218,13 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
                     })
                     .cloned()
                     .collect();
-                if let Some(picked) = filtered.get(*selected) {
-                    state.model_id = picked.clone();
-                    state.cursor_model = state.model_id.len();
-                    if state.model_name.is_empty() || state.model_name == state.model_id {
-                        state.model_name = state.model_id.clone();
-                        state.cursor_model_name = state.model_name.len();
-                    }
+                let picked = filtered.get(*selected).cloned();
+                if let Some(picked) = picked {
+                    state.choose_picker_value(picked);
+                } else {
+                    state.mode = ConnectWizardMode::Form;
+                    state.catalog_picker = false;
                 }
-                state.mode = ConnectWizardMode::Form;
                 return WizardOutcome::Changed;
             }
             _ => return WizardOutcome::Unhandled,
@@ -1047,12 +1239,6 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
     }
 
     // Ctrl+S or Ctrl+Enter submits from anywhere
-    if state.is_cloud()
-        && (key.code == KeyCode::Enter
-            || (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL)))
-    {
-        return WizardOutcome::UseCloudCatalog;
-    }
     if (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
         || (key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
     {
@@ -1228,6 +1414,19 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
                     }
                     WizardOutcome::Changed
                 }
+                Field::Preset if state.base_url.trim().is_empty() => {
+                    state.show_advanced = true;
+                    state.focused = Field::Url;
+                    WizardOutcome::Changed
+                }
+                Field::Url => {
+                    if valid_provider_url(state.base_url.trim()) {
+                        state.advance_step();
+                    } else {
+                        state.error = "Enter a valid provider Base URL.".to_string();
+                    }
+                    WizardOutcome::Changed
+                }
                 Field::Preset => {
                     // The provider list is rendered inline on the provider
                     // step, so Enter simply continues to the key.
@@ -1236,9 +1435,7 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
                 }
                 Field::ApiKey => {
                     let url = state.base_url.trim();
-                    let loopback = url.starts_with("http://localhost")
-                        || url.starts_with("http://127.0.0.1")
-                        || url.starts_with("http://[::1]");
+                    let loopback = is_loopback_url(url);
                     if state.api_key.trim().is_empty() && !loopback {
                         state.error = "Paste the API key for this provider.".to_string();
                         WizardOutcome::Changed
@@ -1366,14 +1563,15 @@ pub fn handle_wizard_mouse(
                             state.toggle_advanced();
                             return WizardOutcome::Changed;
                         }
+                        ConnectHitTarget::OpenCatalog => {
+                            state.open_catalog();
+                            return WizardOutcome::Changed;
+                        }
                         ConnectHitTarget::FetchModelsBtn => {
                             state.start_fetch_models();
                             return WizardOutcome::Changed;
                         }
                         ConnectHitTarget::SubmitBtn => {
-                            if state.is_cloud() {
-                                return WizardOutcome::UseCloudCatalog;
-                            }
                             if let Some(res) = state.validate_and_build() {
                                 return WizardOutcome::Submitted(res);
                             }
@@ -1382,10 +1580,11 @@ pub fn handle_wizard_mouse(
                         ConnectHitTarget::PresetChoice(idx) => {
                             state.set_preset(idx);
                             state.mode = ConnectWizardMode::Form;
-                            if state.is_cloud() {
-                                return WizardOutcome::UseCloudCatalog;
+                            if state.base_url.is_empty() {
+                                state.focused = Field::Url;
+                            } else {
+                                state.advance_step();
                             }
-                            state.advance_step();
                             return WizardOutcome::Changed;
                         }
                         ConnectHitTarget::ProtocolChoice(idx) => {
@@ -1396,31 +1595,26 @@ pub fn handle_wizard_mouse(
                             return WizardOutcome::Changed;
                         }
                         ConnectHitTarget::ModelChoice(idx) => {
-                            if let ConnectWizardMode::PickingModel {
+                            let picked = if let ConnectWizardMode::PickingModel {
                                 ref models,
                                 ref filter,
                                 ..
                             } = state.mode
                             {
-                                let filtered: Vec<&String> = models
+                                models
                                     .iter()
                                     .filter(|m| {
                                         filter.is_empty()
                                             || m.to_lowercase().contains(&filter.to_lowercase())
                                     })
-                                    .collect();
-                                if let Some(m) = filtered.get(idx) {
-                                    state.model_id = (*m).clone();
-                                    state.cursor_model = state.model_id.len();
-                                    if state.model_name.is_empty()
-                                        || state.model_name == state.model_id
-                                    {
-                                        state.model_name = state.model_id.clone();
-                                        state.cursor_model_name = state.model_name.len();
-                                    }
-                                }
+                                    .nth(idx)
+                                    .cloned()
+                            } else {
+                                None
+                            };
+                            if let Some(picked) = picked {
+                                state.choose_picker_value(picked);
                             }
-                            state.mode = ConnectWizardMode::Form;
                             return WizardOutcome::Changed;
                         }
                     }
@@ -1456,6 +1650,11 @@ pub fn render_wizard(
             id: 0,
         },
         Shortcut {
+            label: "Ctrl+D directory",
+            clickable: false,
+            id: 0,
+        },
+        Shortcut {
             label: "Ctrl+S connect",
             clickable: true,
             id: 1,
@@ -1468,7 +1667,7 @@ pub fn render_wizard(
     ];
 
     let modal_config = ModalWindowConfig {
-        title: "Connect Model Provider",
+        title: "Astra · Model provider",
         tabs: None,
         shortcuts: &shortcuts,
         sizing: ModalSizing {
@@ -1541,11 +1740,7 @@ fn render_connect_form(
     if cur_y < max_y {
         let header = Line::from(vec![
             Span::styled(
-                if state.is_cloud() {
-                    "Account catalog".to_string()
-                } else {
-                    format!("Step {} of 3", state.step.number())
-                },
+                format!("Step {} of 3", state.step.number()),
                 Style::default().fg(theme.gray),
             ),
             Span::styled("  ", Style::default()),
@@ -1564,20 +1759,36 @@ fn render_connect_form(
             area.x,
             cur_y,
             &Line::from(Span::styled(
-                if state.is_cloud() {
-                    "Enter opens your account's live model catalog; no provider API key needed"
-                } else {
-                    state.step.hint()
-                },
+                state.step.hint(),
                 Style::default().fg(theme.gray),
             )),
             area.width,
         );
         cur_y += 1;
     }
+    if cur_y < max_y && state.step == WizardStep::Provider {
+        buf.set_line(
+            area.x,
+            cur_y,
+            &Line::from(Span::styled(
+                state.catalog_status.as_str(),
+                Style::default().fg(theme.fuzzy_accent),
+            )),
+            area.width,
+        );
+        state.hit_areas.push(ConnectHitArea {
+            rect: Rect {
+                x: area.x,
+                y: cur_y,
+                width: area.width,
+                height: 1,
+            },
+            target: ConnectHitTarget::OpenCatalog,
+        });
+        cur_y += 1;
+    }
     cur_y += 1;
 
-    let preset = PRESET_DEFS[state.preset_idx];
     if state.step == WizardStep::Provider {
         // Keep the panel usable on short terminals: reserve the key/model
         // rows, the advanced disclosure, the status line and the Connect
@@ -1636,14 +1847,10 @@ fn render_connect_form(
             };
             // Show the wire protocol: `openai` and `openai_responses` share a
             // base URL, so the endpoint alone cannot tell them apart.
-            let protocol_tag = if def.id == "topodrive_cloud" {
-                "per model"
-            } else {
-                match def.protocol {
-                    ProtocolBackend::ChatCompletions => "chat",
-                    ProtocolBackend::Responses => "responses",
-                    ProtocolBackend::Messages => "messages",
-                }
+            let protocol_tag = match def.protocol {
+                ProtocolBackend::ChatCompletions => "chat",
+                ProtocolBackend::Responses => "responses",
+                ProtocolBackend::Messages => "messages",
             };
             let spans = vec![
                 Span::styled(
@@ -1675,39 +1882,10 @@ fn render_connect_form(
         cur_y += 1;
     }
 
-    if state.is_cloud() {
-        for text in [
-            "Models and prices come from the administrator's cloud catalog.",
-            "Each model uses its configured native protocol, without conversion.",
-            "[ Open Account Models ]",
-        ] {
-            if cur_y >= max_y {
-                break;
-            }
-            buf.set_line(
-                area.x,
-                cur_y,
-                &Line::from(Span::styled(text, Style::default().fg(theme.fuzzy_accent))),
-                area.width,
-            );
-            state.hit_areas.push(ConnectHitArea {
-                rect: Rect {
-                    x: area.x,
-                    y: cur_y,
-                    width: area.width,
-                    height: 1,
-                },
-                target: ConnectHitTarget::SubmitBtn,
-            });
-            cur_y += 1;
-        }
-        return;
-    }
-
-    let endpoint_hint = if preset.base_url.is_empty() {
+    let endpoint_hint = if state.base_url.is_empty() {
         "custom endpoint".to_string()
     } else {
-        preset.base_url.to_string()
+        state.base_url.clone()
     };
     let mut rows: Vec<(Field, &str, &str, String)> = Vec::new();
     if state.show_advanced {
@@ -1733,7 +1911,7 @@ fn render_connect_form(
             Field::Preset,
             "Provider",
             state.current_preset_id(),
-            format!("[ {} \u{25be} ]  {endpoint_hint}", preset.label),
+            format!("[ {} \u{25be} ]  {endpoint_hint}", state.provider_name),
         ));
     }
     rows.push((
@@ -2099,15 +2277,7 @@ fn render_preset_picker(
             Span::styled(pfx, pfx_style),
             Span::styled(format!("{:<28}", def.label), name_style),
             Span::styled(
-                format!(
-                    " ({})  {}",
-                    if def.id == "topodrive_cloud" {
-                        "per model"
-                    } else {
-                        def.protocol.short_label()
-                    },
-                    def.base_url
-                ),
+                format!(" ({})  {}", def.protocol.short_label(), def.base_url),
                 url_style,
             ),
         ];
@@ -2201,7 +2371,17 @@ fn render_model_picker(
     let max_y = area.y + area.height;
 
     let header = Line::from(vec![Span::styled(
-        "◆ Pick Model ID from Upstream Server (Type to filter, Enter to select, Esc back)",
+        if state.catalog_picker {
+            "◆ models.dev providers · Type to search · Enter to select"
+        } else if state
+            .fetch_status
+            .as_deref()
+            .is_some_and(|status| status.contains("models.dev"))
+        {
+            "◆ models.dev model list (not verified) · Type to search"
+        } else {
+            "◆ Choose a model · Type to search · Enter to select"
+        },
         Style::default()
             .fg(theme.fuzzy_accent)
             .add_modifier(Modifier::BOLD),
@@ -2213,7 +2393,11 @@ fn render_model_picker(
         Span::styled(" Filter: ", Style::default().fg(theme.gray_dim)),
         Span::styled(
             if filter.is_empty() {
-                "(all models)"
+                if state.catalog_picker {
+                    "(all providers)"
+                } else {
+                    "(all models)"
+                }
             } else {
                 filter
             },
@@ -2232,7 +2416,7 @@ fn render_model_picker(
 
     if filtered.is_empty() {
         let none_line = Line::from(vec![Span::styled(
-            "   (No models matching filter)",
+            "   (No matches)",
             Style::default().fg(theme.gray),
         )]);
         buf.set_line(area.x, cur_y, &none_line, area.width);
@@ -2339,10 +2523,7 @@ mod tests {
     #[test]
     fn wizard_presets_match_shell_configuration() {
         let configured = xai_grok_shell::util::config::CUSTOM_MODEL_PROVIDER_PRESETS;
-        let byok: Vec<_> = PRESET_DEFS
-            .iter()
-            .filter(|preset| preset.id != "topodrive_cloud")
-            .collect();
+        let byok: Vec<_> = PRESET_DEFS.iter().collect();
         assert_eq!(byok.len(), configured.len());
         for (wizard, configured) in byok.into_iter().zip(configured) {
             assert_eq!(wizard.id, configured.id);
@@ -2353,28 +2534,14 @@ mod tests {
     }
 
     #[test]
-    fn cloud_provider_uses_account_catalog_not_api_key_form() {
-        let mut state = ConnectWizardState::default();
-        let idx = PRESET_DEFS
-            .iter()
-            .position(|preset| preset.id == "topodrive_cloud")
-            .unwrap();
-        state.set_preset(idx);
-        assert_eq!(state.tab_order(), vec![Field::Preset, Field::Submit]);
-        assert_eq!(
-            handle_wizard_key(&mut state, &k(KeyCode::Enter)),
-            WizardOutcome::UseCloudCatalog
-        );
-        assert!(state.validate_and_build().is_none());
-        state.start_fetch_models();
-        assert!(!state.is_fetching);
-        assert!(state.fetch_rx.is_none());
-    }
-
-    #[test]
     fn custom_preset_clears_url() {
         let mut s = ConnectWizardState::default();
-        s.set_preset(9); // custom
+        s.set_preset(
+            PRESET_DEFS
+                .iter()
+                .position(|preset| preset.id == "custom")
+                .unwrap(),
+        );
         assert_eq!(s.current_preset_id(), "custom");
         assert_eq!(s.base_url, "");
     }
@@ -2398,6 +2565,26 @@ mod tests {
         assert!(res.is_none());
         assert!(s.error.contains("API key"));
         assert_eq!(s.focused, Field::ApiKey);
+    }
+
+    #[test]
+    fn switching_provider_does_not_reuse_secret_or_custom_endpoint() {
+        let mut s = ConnectWizardState::default();
+        s.api_key = "secret".into();
+        s.base_url = "https://old.example/v1".into();
+        s.set_preset(2);
+        assert!(s.api_key.is_empty());
+        assert_eq!(s.base_url, "https://api.anthropic.com/v1");
+    }
+
+    #[test]
+    fn deceptive_localhost_name_requires_real_provider_key() {
+        let mut s = ConnectWizardState {
+            model_id: "m".into(),
+            base_url: "http://localhost.example/v1".into(),
+            ..ConnectWizardState::default()
+        };
+        assert!(s.validate_and_build().is_none());
     }
 
     #[test]
@@ -2453,12 +2640,10 @@ mod tests {
 
     #[test]
     fn minimax_preset_sets_injects_think_tags() {
-        let mut s = ConnectWizardState {
-            model_id: "MiniMax-M3".into(),
-            api_key: "sk-mm".into(),
-            ..ConnectWizardState::default()
-        };
+        let mut s = ConnectWizardState::default();
         s.set_preset(7); // minimax_cn
+        s.model_id = "MiniMax-M3".into();
+        s.api_key = "sk-mm".into();
         let res = s.validate_and_build().expect("valid");
         assert_eq!(res.provider, "minimax_cn");
         assert!(res.injects_think_tags);
@@ -2497,7 +2682,12 @@ mod tests {
     #[test]
     fn custom_preset_opens_advanced_and_endpoint_presets_do_not() {
         let mut s = ConnectWizardState::default();
-        s.set_preset(9); // custom
+        s.set_preset(
+            PRESET_DEFS
+                .iter()
+                .position(|preset| preset.id == "custom")
+                .unwrap(),
+        );
         assert!(s.show_advanced, "custom needs a visible base URL field");
         s.set_preset(0); // openai
         assert!(!s.show_advanced);

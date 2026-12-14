@@ -39,6 +39,7 @@ pub mod notifications;
 #[allow(unused_imports, unused_macros)]
 pub mod obf;
 pub mod plugin_cmd;
+pub mod provider_setup;
 pub mod pty_wrap;
 pub mod recent_dirs;
 pub mod scrollback;

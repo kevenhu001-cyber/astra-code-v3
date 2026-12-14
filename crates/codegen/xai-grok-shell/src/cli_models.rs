@@ -45,6 +45,33 @@ impl AuthStatus {
         Self::NotAuthenticated
     }
 }
+/// Is a provider ready without using any Astra account session?
+pub fn provider_configured(config: &AgentConfig) -> bool {
+    if config.grok_com_config.api_key_auth_disabled()
+        || matches!(
+            config.grok_com_config.preferred_method,
+            Some(xai_grok_login::PreferredAuthMethod::Oidc)
+        )
+    {
+        return false;
+    }
+    if crate::agent::auth_method::has_xai_api_key_env()
+        || xai_grok_login::read_api_key(&crate::util::grok_home::grok_home())
+            .is_some_and(|key| !key.trim().is_empty())
+    {
+        return true;
+    }
+    let models = crate::agent::config::resolve_model_list(config, None);
+    if let Some(default) = config.models.default.as_deref() {
+        if let Some(entry) = models.get(default) {
+            return entry.has_own_credentials();
+        }
+    }
+    models
+        .values()
+        .any(crate::agent::config::ModelEntry::has_own_credentials)
+}
+
 /// Fetch model state (available models and the default) over an ACP channel.
 pub async fn list_models(
     acp_tx: &AcpAgentTx,

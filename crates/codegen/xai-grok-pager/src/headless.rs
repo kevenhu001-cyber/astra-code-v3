@@ -459,18 +459,8 @@ fn auto_respond_to_permissions(
 }
 
 /// "Not signed in" error message, tailored to the session type.
-fn auth_required_message(interactive: bool) -> String {
-    if interactive {
-        "Not signed in. Run `astra login` to authenticate \
-         (or `astra login --device-code` if no browser is available)."
-            .to_string()
-    } else {
-        "Not signed in. To authenticate without a browser, run:\n  \
-         astra login --device-code\n\n\
-         Alternatively, set the XAI_API_KEY environment variable \
-         or run `astra login` on a machine with a browser."
-            .to_string()
-    }
+fn auth_required_message(_interactive: bool) -> String {
+    "No model provider configured. Run `astra configure` in a terminal, or set provider credentials in ~/.astra/config.toml before running headless.".to_string()
 }
 
 /// Authenticate via the agent's `defaultAuthMethodId`, failing closed when none is available.

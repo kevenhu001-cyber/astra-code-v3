@@ -668,38 +668,13 @@ pub async fn run(
     let startup_start = std::time::Instant::now();
     let raw_config = xai_grok_shell::config::load_effective_config()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    let (grok_com_config, proxy_base_url) =
-        match xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw_config) {
-            Ok(c) => (c.grok_com_config, c.endpoints.proxy_url()),
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to parse config for auth refresh, using defaults");
-                (
-                    xai_grok_login::GrokComConfig::default(),
-                    xai_grok_shell::agent::config::EndpointsConfig::default().proxy_url(),
-                )
-            }
-        };
-    if let xai_grok_login::PreTuiLoginOutcome::SignedIn(auth) =
-        xai_grok_login::maybe_run_pre_tui_external_login(
-            &grok_com_config,
-            proxy_base_url.clone(),
-            args.force_login,
-            io::stdin().is_terminal(),
-        )
-        .await?
-    {
-        xai_grok_shell::agent::init::apply_post_login_config(*auth).await?;
-        args.force_login = false;
-    }
+    let grok_com_config = xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw_config)
+        .map_err(anyhow::Error::msg)?
+        .grok_com_config;
     xai_tty_utils::redirect_native_stderr();
-    let refreshed_auth = tokio::time::timeout(
-        xai_grok_shell::http::STARTUP_AUTH_REFRESH_TIMEOUT,
-        xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url),
-    )
-    .await
-    .unwrap_or(None);
+    // Provider-only startup never starts or refreshes an account session.
     let settings_query = xai_grok_shell::agent::remote_config::settings_get::SettingsQuery::resolve(
-        refreshed_auth,
+        None,
         Some(grok_com_config.clone()),
     );
     let had_prefetch =

@@ -2200,6 +2200,13 @@ impl Config {
         config.image_description_model = model_overrides.image_description;
         config.prompt_suggest_model_pin = model_overrides.prompt_suggestion;
         config.apply_env_overrides();
+        // Astra is BYOK-first. An account session is never needed for a model
+        // provider; keep explicit policy pins intact (startup rejects OIDC-only
+        // deployments rather than bypassing their key restrictions).
+        if config.grok_com_config.preferred_method.is_none() {
+            config.grok_com_config.preferred_method =
+                Some(xai_grok_login::PreferredAuthMethod::ApiKey);
+        }
         Ok(config)
     }
     /// Populate trust-independent `#[serde(skip)]` subagent base fields.

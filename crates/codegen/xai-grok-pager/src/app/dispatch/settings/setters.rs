@@ -1892,6 +1892,7 @@ fn canonical_custom_model_provider(value: &str) -> &'static str {
         "anthropic" => "anthropic",
         "topodrive" => "topodrive",
         "xai" => "xai",
+        "openrouter" => "openrouter",
         "deepseek" => "deepseek",
         "zhipu" => "zhipu",
         "xiaomi" => "xiaomi",
@@ -2051,9 +2052,7 @@ pub(in crate::app::dispatch) fn connect_custom_model(
         model_id = %model_id,
         "connect custom model",
     );
-    app.show_toast(&format!(
-        "\u{2713} Connected {display_name} ({model_id}) — restart to apply"
-    ));
+    app.show_toast("Saving provider configuration…");
     let api_backend = api_backend.unwrap_or_else(|| {
         xai_grok_shell::util::config::find_custom_model_provider(canonical)
             .map(|preset| preset.api_backend.to_string())

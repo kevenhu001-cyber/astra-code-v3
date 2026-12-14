@@ -1196,7 +1196,9 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::PermissionSelect(option_id) => dispatch_permission_select(app, option_id),
         Action::PermissionFollowup(text) => dispatch_permission_followup(app, text),
         Action::PermissionCancel => dispatch_permission_cancel(app),
+        Action::Logout if app.is_api_key_auth => dispatch_open_connect_wizard(app, None),
         Action::Logout => dispatch_logout(app),
+        Action::SwitchAccount if app.is_api_key_auth => dispatch_open_connect_wizard(app, None),
         Action::SwitchAccount => dispatch_switch_account(app),
         Action::CheckSubscription => vec![Effect::CheckSubscription { verify: None }],
         Action::RetryCreditLimitPrompt => super::billing::dispatch_retry_credit_limit_prompt(app),
@@ -1253,6 +1255,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             with_active_agent(app, |agent| agent.cycle_highlighted_link(false));
             vec![]
         }
+        Action::Login if app.is_api_key_auth => dispatch_open_connect_wizard(app, None),
         Action::Login => dispatch_login(app),
         Action::CancelLogin => dispatch_cancel_login(app),
         Action::SubmitAuthCode(code) => dispatch_submit_auth_code(app, code),

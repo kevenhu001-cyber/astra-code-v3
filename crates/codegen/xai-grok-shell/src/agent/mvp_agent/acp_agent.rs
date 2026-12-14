@@ -361,7 +361,7 @@ impl acp::Agent for MvpAgent {
             ),
         );
         let mut has_cached_token = init_has_current;
-        if !init_has_current && init_is_expired {
+        if !init_has_current && init_is_expired && preferred_method_early != Some(xai_grok_login::PreferredAuthMethod::ApiKey) {
             let _t = xai_grok_telemetry::instrumentation::timer(
                 "startup.acp_initialize.silent_refresh",
             );

@@ -114,9 +114,14 @@ cargo build -p xai-grok-pager-bin --release  # release binary: target/release/as
 cargo check -p xai-grok-pager-bin            # fast validation
 ```
 
-The binary artifact is named `astra`. On first launch it opens your browser to
-authenticate — see the
-[authentication guide](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
+The binary artifact is named `astra`. Run it to start the provider setup
+TUI on first launch — **no Astra account or browser login is required**.
+Choose a provider, paste its API key, and select a model. The public
+[models.dev](https://models.dev/) directory (Ctrl+D) fills compatible
+provider endpoints and models; custom URLs and manually entered model IDs
+also work offline. Run `astra configure` at any time, or `/connect` in an
+existing session (restart after saving). See the
+[provider configuration guide](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
 
 ## Documentation
 

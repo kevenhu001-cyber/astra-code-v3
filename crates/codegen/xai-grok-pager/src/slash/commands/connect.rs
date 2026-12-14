@@ -9,21 +9,19 @@
 //!   /connect <preset> <model_id> <key>    one-shot connect (URL omitted for presets)
 //!   /connect <preset> <model_id> <key> <base_url>   with explicit endpoint
 //!
-//! Account models come from the cloud catalog. BYOK model IDs are discovered
+//! BYOK model IDs are discovered
 //! from the provider, or entered explicitly; no model names are suggested locally.
 //!
 //! The command writes the `[model.astra-custom]` block via the shell's config
 //! persist path and pins it as `[models].default`. A restart is required for
 //! the new endpoint to take effect.
 
-use crate::acp::model_state::ModelState;
 use crate::app::actions::Action;
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
 
 /// Canonical preset ids advertised by `/connect`. Mirrors the shell's
-/// `CUSTOM_MODEL_PROVIDER_PRESETS`, plus the account-authenticated cloud entry.
+/// `CUSTOM_MODEL_PROVIDER_PRESETS`.
 const CONNECT_PRESETS: &[(&str, &str)] = &[
-    ("topodrive_cloud", "Topodrive (account / cloud)"),
     ("openai", "OpenAI (Chat Completions)"),
     ("openai_responses", "OpenAI (Responses)"),
     ("anthropic", "Anthropic (Messages)"),
@@ -33,6 +31,8 @@ const CONNECT_PRESETS: &[(&str, &str)] = &[
     ("xiaomi", "小米 Xiaomi"),
     ("minimax_cn", "MiniMax CN"),
     ("zai", "zAI"),
+    ("openrouter", "OpenRouter"),
+    ("xai", "xAI"),
     ("custom", "Other (custom URL)"),
 ];
 
@@ -70,11 +70,7 @@ impl SlashCommand for ConnectCommand {
             CONNECT_PRESETS
                 .iter()
                 .map(|(id, label)| {
-                    let description = if *id == "topodrive_cloud" {
-                        "Account sign-in; models and prices from the cloud catalog".to_string()
-                    } else {
-                        "API key; discover models from the provider".to_string()
-                    };
+                    let description = "API key; discover models from the provider".to_string();
                     ArgItem {
                         display: label.to_string(),
                         match_text: id.to_string(),
@@ -86,15 +82,8 @@ impl SlashCommand for ConnectCommand {
         )
     }
 
-    fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
+    fn run(&self, _ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         let trimmed = args.trim();
-        if trimmed.eq_ignore_ascii_case("topodrive")
-            || trimmed.eq_ignore_ascii_case("topodrive_cloud")
-        {
-            return CommandResult::Action(Action::OpenConnectWizardForPreset(
-                "topodrive_cloud".into(),
-            ));
-        }
         if trimmed.is_empty() {
             // No args -> open the guided wizard instead of dumping help
             // text. The wizard walks URL -> model id -> API key, and
@@ -109,15 +98,6 @@ impl SlashCommand for ConnectCommand {
         // itself contain no spaces (http(s)://…), so simple splitting is safe.
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         let (provider, rest) = parts.split_first().expect("non-empty");
-        if provider.eq_ignore_ascii_case("topodrive_cloud") {
-            return if rest.len() != 1 {
-                CommandResult::Error("Use /connect topodrive_cloud [model]. Account models do not need a provider API key.".into())
-            } else if let Some(id) = ctx.models.resolve_by_name_or_id(rest[0]) {
-                CommandResult::Action(Action::SetDefaultModel(id))
-            } else {
-                CommandResult::Error("Model not found in your account catalog. Run /connect topodrive to load the cloud models.".into())
-            };
-        }
 
         let provider_lc = provider.to_ascii_lowercase();
         let preset = CONNECT_PRESETS
@@ -219,13 +199,8 @@ fn display_name_for(provider: &str, model_id: &str) -> String {
 
 /// Help text shown when `/connect` is run with no arguments.
 fn guided_help() -> String {
-    let mut s = String::from(
-        "Run /connect topodrive for account models (no API key).\n\nBYOK providers:\n\n",
-    );
+    let mut s = String::from("Configure a provider with /connect.\n\nAPI-key providers:\n\n");
     for (id, label) in CONNECT_PRESETS {
-        if *id == "topodrive_cloud" {
-            continue;
-        }
         s.push_str(&format!(
             "  /connect {id} <model_id> <api_key>\n    {label}\n"
         ));
@@ -292,7 +267,7 @@ mod tests {
     #[test]
     fn advertised_presets_match_shell_configuration() {
         let command_ids: Vec<_> = CONNECT_PRESETS.iter().map(|(id, _)| *id).collect();
-        let mut expected_ids = vec!["topodrive_cloud"];
+        let mut expected_ids = vec![];
         expected_ids.extend(
             xai_grok_shell::util::config::CUSTOM_MODEL_PROVIDER_PRESETS
                 .iter()
@@ -455,9 +430,9 @@ mod tests {
     }
 
     #[test]
-    fn guided_help_distinguishes_account_models_from_byok() {
+    fn guided_help_describes_byok() {
         let msg = guided_help();
-        assert!(msg.contains("account models (no API key)"), "{msg}");
+        assert!(msg.contains("API-key providers"), "{msg}");
         assert!(!msg.contains("gpt-5.6"), "{msg}");
         assert!(
             msg.contains("any model ID the provider serves works"),
@@ -500,7 +475,6 @@ mod tests {
         assert!(items.iter().any(|i| i.match_text == "openai"));
         assert!(items.iter().any(|i| i.match_text == "anthropic"));
         assert!(items.iter().any(|i| i.match_text == "topodrive"));
-        assert!(items.iter().any(|i| i.match_text == "topodrive_cloud"));
         assert!(items.iter().any(|i| i.match_text == "deepseek"));
         assert!(items.iter().any(|i| i.match_text == "zhipu"));
         assert!(items.iter().any(|i| i.match_text == "xiaomi"));
@@ -523,10 +497,10 @@ mod tests {
     }
 
     #[test]
-    fn topodrive_without_key_opens_account_catalog() {
+    fn topodrive_without_key_opens_provider_form() {
         assert!(matches!(
             run("topodrive"),
-            CommandResult::Action(Action::OpenConnectWizardForPreset(provider)) if provider == "topodrive_cloud"
+            CommandResult::Action(Action::OpenConnectWizardForPreset(provider)) if provider == "topodrive"
         ));
         assert!(matches!(
             run("topodrive_cloud unknown-model"),

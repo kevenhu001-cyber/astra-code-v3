@@ -2182,6 +2182,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             vec![]
         }
         TaskResult::SettingPersisted { key, value } => {
+            if key == "custom_model_config" {
+                app.show_toast("Provider saved. Restart Astra to use the selected model.");
+            }
             if key == "custom_model_api_key" {
                 tracing::trace!(
                     target: "settings",
