@@ -15,14 +15,15 @@ pub enum AuthStatus {
     NotAuthenticated,
 }
 impl AuthStatus {
-    /// Banner status precedence: env key, then session, then BYOK, then deployment, then none.
-    /// Differs from sampling (`resolve_credentials`: BYOK, then session, then env) so a logged-in user sees the login host.
+    /// Banner status precedence: env key, then a permitted legacy session, then BYOK, then deployment, then none.
     /// BYOK uses [`crate::agent::auth_method::should_advertise_xai_api_key`] so `disable_api_key_auth` is honored.
     pub fn resolve(agent_config: &AgentConfig) -> Self {
         if crate::agent::auth_method::has_xai_api_key_env() {
             return Self::ApiKey;
         }
-        if agent_config.create_auth_manager().current().is_some() {
+        if !agent_config.grok_com_config.blocks_automatic_oidc()
+            && agent_config.create_auth_manager().current().is_some()
+        {
             let backend = xai_grok_login::backend::ActiveAuthBackend::default();
             return Self::LoggedIn(xai_grok_login::backend::AuthBackend::login_host(
                 &backend,
@@ -294,7 +295,7 @@ mod tests {
     }
     #[test]
     #[serial]
-    fn resolve_priority_session_over_byok_and_deployment() {
+    fn resolve_provider_pin_ignores_legacy_session() {
         let (_dir, _g) = isolate_auth_sources();
         let json = serde_json::to_string(&session_credential()).unwrap();
         let _auth = EnvGuard::set("GROK_AUTH", &json);
@@ -302,7 +303,7 @@ mod tests {
         let cfg = config_from_toml(&byok_and_deployment_toml(dm));
         assert_eq!(
             AuthStatus::resolve(&cfg),
-            AuthStatus::LoggedIn(prod_ws_host())
+            AuthStatus::ModelCredentials(dm.to_owned())
         );
     }
     #[test]

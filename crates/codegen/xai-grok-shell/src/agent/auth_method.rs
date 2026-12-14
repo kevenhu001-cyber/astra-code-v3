@@ -262,9 +262,9 @@ pub(crate) fn session_token_auth_gate(
 }
 
 pub const AUTH_ERROR_SESSION_EXPIRED: &str =
-    "Session expired. Run `astra login` to re-authenticate.";
+    "Session expired. Run `astra configure` to configure a model provider.";
 
-pub const AUTH_ERROR_API_KEY: &str = "Authentication failed. Run `astra login`, or add api_key to ~/.astra/config.toml for a custom provider.";
+pub const AUTH_ERROR_API_KEY: &str = "Provider authentication failed. Run `astra configure` to check the provider, endpoint, and API key.";
 
 /// Next ACP method id when `cached_token` cannot proceed (missing / expired / legacy WebLogin), or `None` when fallthrough is forbidden.
 /// Unpinned: prefer non-interactive `xai.api_key` when advertiseable, else interactive `grok.com`. Pinned `oidc`: **no** fallthrough to api_key; return `None` so the caller fails auth.
@@ -284,11 +284,11 @@ pub(crate) fn method_id_after_cached_token_unavailable(
 }
 
 /// Error when `preferred_method=api_key` but no key/BYOK credentials exist.
-pub const PREFERRED_API_KEY_UNAVAILABLE: &str = "preferred_method=api_key but no API key is configured (set ASTRA_API_KEY or model api_key/env_key in config.toml).";
+pub const PREFERRED_API_KEY_UNAVAILABLE: &str = "No model provider credentials configured. Run `astra configure` or set a provider API key in config.toml.";
 
 /// Error when `preferred_method=oidc` but the session path cannot proceed.
 pub const PREFERRED_OIDC_UNAVAILABLE: &str =
-    "preferred_method=oidc but no session is available. Run `astra login` to authenticate.";
+    "This configuration requires legacy account authentication. Change the permitted authentication method to API key and run `astra configure`.";
 
 pub const XAI_API_KEY_METHOD_ID: &str = "astracode.api_key";
 /// Pre-rebrand method id. Still classified so a cached selection keeps working;

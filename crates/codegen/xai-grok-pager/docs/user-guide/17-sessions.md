@@ -185,7 +185,7 @@ This shows:
 
 - Session title (when set)
 - Shell version
-- Auth method (OAuth vs API key; API-key sessions also suggest `astra login` for SuperGrok)
+- Model provider credential status
 - Session ID
 - Working directory
 - Model (with a model hash for coding models)

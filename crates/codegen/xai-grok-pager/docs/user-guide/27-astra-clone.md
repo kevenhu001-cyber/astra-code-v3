@@ -54,15 +54,15 @@ grove doctor --install-agent
 
 ## Authentication
 
-Git credentials for a clone belong to the **Grove daemon**, not to `astra login`.
+Git credentials for a clone belong to the **Grove daemon**, not to Astra model provider configuration.
 The two are separate worlds:
 
 | World | Covers | Commands | Store |
 |-------|--------|----------|-------|
-| Grok | the model and API | `astra login`, `astra logout` | `~/.astra/auth.json` |
+| Astra | the model and API | `astra configure`, `/connect` | `~/.astra/config.toml` |
 | Grove Git | the remote this clone fetches from | `grove status`, `grove reload-credentials` | the daemon's credential cell, built from `auth_mode` in Grove config (`git credential` helper, a carrier token file, or `GROVE_AUTH_TOKEN`) |
 
-`astra clone` never reads `~/.astra/auth.json` for Git. Signing into Grok does not
+`astra clone` never reads `~/.astra/auth.json` for Git. Configuring an API provider does not
 give the daemon a credential for the remote, and neither does
 `[clone] enabled = true`: that flag is a **product gate** deciding whether
 `astra clone` runs at all, not authorization for GitHub.
@@ -72,7 +72,7 @@ class and the commands that own it, without the remote URL:
 
 ```
 Grove Git credentials rejected (unavailable).
-Grove Git credentials belong to the Grove daemon, not `astra login`.
+Grove Git credentials belong to the Grove daemon, not Astra model provider configuration.
 Check `grove status` then `grove reload-credentials`.
 ```
 
