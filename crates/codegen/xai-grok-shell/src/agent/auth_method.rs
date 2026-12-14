@@ -287,8 +287,7 @@ pub(crate) fn method_id_after_cached_token_unavailable(
 pub const PREFERRED_API_KEY_UNAVAILABLE: &str = "No model provider credentials configured. Run `astra configure` or set a provider API key in config.toml.";
 
 /// Error when `preferred_method=oidc` but the session path cannot proceed.
-pub const PREFERRED_OIDC_UNAVAILABLE: &str =
-    "This configuration requires legacy account authentication. Change the permitted authentication method to API key and run `astra configure`.";
+pub const PREFERRED_OIDC_UNAVAILABLE: &str = "This configuration requires legacy account authentication. Change the permitted authentication method to API key and run `astra configure`.";
 
 pub const XAI_API_KEY_METHOD_ID: &str = "astracode.api_key";
 /// Pre-rebrand method id. Still classified so a cached selection keeps working;
