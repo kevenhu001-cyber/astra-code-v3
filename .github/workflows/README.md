@@ -62,7 +62,7 @@ On-demand   :  workflow_dispatch on every workflow above
 - MSI packaging pins cargo-wix 0.3.9 and passes the validated directory
   containing both `candle.exe` and `light.exe` through `--bin-path`.
   WiX binary archives may be flat, whereas cargo-wix appends `bin` to `WIX`.
-  MSI failure is optional for release publishing; cancellation still stops it.
+  Publishing requires the five verified platform archives and the MSI, so the latest Release never advertises a missing installer. The account service is not included in CLI releases.
 - `audit.yml`'s license job is gated by a checked-in `audit-baseline.txt`.
   The first run creates it; later runs fail if the dep license set drifts.
 - `nightly.yml`'s `upstream-merge-probe` job fetches the `xai-org/grok-build`

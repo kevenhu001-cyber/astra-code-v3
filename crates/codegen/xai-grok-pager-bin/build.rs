@@ -13,6 +13,7 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=GROK_VERSION");
+    println!("cargo:rerun-if-env-changed=ASTRA_RELEASE_TAG");
 
     // Watch the git files that change on commit/checkout so the version stamp refreshes
     // Never emit a missing path: cargo treats it as always dirty and rebuilds this crate every build
@@ -31,7 +32,11 @@ fn main() {
         .filter(|s| s.len() == 12)
         .unwrap_or_else(|| "unknown".to_string());
 
-    let version = std::env::var("GROK_VERSION")
+    // Stamp the GitHub release tag in the display version without enabling
+    // the upstream release-channel/telemetry behavior tied to GROK_VERSION.
+    let version = std::env::var("ASTRA_RELEASE_TAG")
+        .map(|tag| tag.trim_start_matches('v').to_owned())
+        .or_else(|_| std::env::var("GROK_VERSION"))
         .or_else(|_| std::env::var("CARGO_PKG_VERSION"))
         .unwrap_or_else(|_| "0.0.0".to_string());
 

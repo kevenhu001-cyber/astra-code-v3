@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Title of the wizard (see `views::connect_wizard::render_wizard`).
 /// Rendered in the modal border; only the wizard ever writes that exact
 /// phrase, so it's a stable "modal is open" gate.
-const WIZARD_TITLE_SENTINEL: &str = "Connect Model Provider";
+const WIZARD_TITLE_SENTINEL: &str = "Astra · Model provider";
 
 /// Total time budget for the three-step flow + persistence. The wizard
 /// itself is snappy (no network), but the persistence side runs through
@@ -58,12 +58,11 @@ async fn connect_wizard_three_step_flow_persists_config() {
         .wait_for_text(WIZARD_TITLE_SENTINEL, WIZARD_TIMEOUT)
         .expect("wizard modal opened");
 
-    // The wizard lands on the Preset field with the account cloud provider
-    // preselected. Arrowing up selects the `custom` preset immediately
-    // above it. The custom provider has no baked-in endpoint, so selecting
-    // it expands the advanced rows and the Base URL field starts empty — its
-    // placeholder proves both.
-    harness.inject_keys(keys::UP).expect("preset up");
+    // OpenAI is the first preset; the custom endpoint is at the end.
+    // Sending Down repeatedly is harmless at the bottom of the list.
+    for _ in 0..20 {
+        harness.inject_keys(keys::DOWN).expect("preset down");
+    }
     harness
         .wait_for_text("<Required for custom providers>", WIZARD_TIMEOUT)
         .expect("custom preset selected, URL field empty");
@@ -75,7 +74,7 @@ async fn connect_wizard_three_step_flow_persists_config() {
     // Type the URL. Paced again so each character lands as its own key
     // event (the wizard only re-renders on Changed outcomes; a coalesced
     // paste still works but paced is friendlier to the assertion timing).
-    let url = "https://example.com/v1";
+    let url = "http://127.0.0.1:1/v1";
     inject_keys_paced(&mut harness, url.as_bytes());
 
     // Tab -> Protocol, Tab -> API key.
@@ -90,16 +89,12 @@ async fn connect_wizard_three_step_flow_persists_config() {
     inject_keys_paced(&mut harness, model_id.as_bytes());
 
     // Submit.
-    harness.inject_keys(b"\r").expect("submit wizard");
+    harness.inject_keys(b"\x13").expect("save wizard");
 
     // The wizard closes; the modal chrome with the title is gone.
     wait_for_labels_absent(&mut harness, &[WIZARD_TITLE_SENTINEL], WIZARD_TIMEOUT);
 
-    // The wizard persists through six `Effect::PersistSetting` tasks which
-    // run CONCURRENTLY on a JoinSet (see `effects::mod`), so each field lands
-    // in config.toml in arbitrary order. Poll until every marker we submitted
-    // is present; dumping the last seen file on timeout keeps failures
-    // diagnosable.
+    // Poll until the atomic provider configuration has been persisted.
     let config_path = content.home().join(".astra").join("config.toml");
     let deadline = std::time::Instant::now() + WIZARD_TIMEOUT;
     let mut last_config = String::from("<no config.toml yet>");

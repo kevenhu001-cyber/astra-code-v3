@@ -63,10 +63,10 @@ pub fn provider_configured(config: &AgentConfig) -> bool {
         return true;
     }
     let models = crate::agent::config::resolve_model_list(config, None);
-    if let Some(default) = config.models.default.as_deref() {
-        if let Some(entry) = models.get(default) {
-            return entry.has_own_credentials();
-        }
+    if let Some(default) = config.models.default.as_deref()
+        && let Some(entry) = models.get(default)
+    {
+        return entry.has_own_credentials();
     }
     models
         .values()
