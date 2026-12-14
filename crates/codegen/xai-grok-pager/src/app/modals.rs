@@ -403,14 +403,6 @@ impl AgentView {
         if let ActiveModal::ConnectWizard { state } = modal {
             use crate::views::connect_wizard::{WizardOutcome, handle_wizard_key};
             match handle_wizard_key(state, key) {
-                WizardOutcome::UseCloudCatalog => {
-                    self.active_modal = None;
-                    return InputOutcome::Action(
-                        crate::app::actions::Action::OpenConnectWizardForPreset(
-                            "topodrive_cloud".into(),
-                        ),
-                    );
-                }
                 WizardOutcome::Closed => {
                     self.active_modal = None;
                     return InputOutcome::Changed;
@@ -539,6 +531,10 @@ impl AgentView {
     ) -> InputOutcome {
         use crate::views::modal::ActiveModal;
 
+        if let Some(ActiveModal::ConnectWizard { state }) = self.active_modal.as_mut() {
+            state.paste_text(text);
+            return InputOutcome::Changed;
+        }
         let event = crossterm::event::Event::Paste(text.to_owned());
         if matches!(self.active_modal, Some(ActiveModal::DocPicker { .. })) {
             return self.handle_doc_input(&event);
@@ -1406,14 +1402,6 @@ impl AgentView {
         if let Some(ActiveModal::ConnectWizard { state }) = self.active_modal.as_mut() {
             use crate::views::connect_wizard::{WizardOutcome, handle_wizard_mouse};
             match handle_wizard_mouse(state, mouse.kind, mouse.column, mouse.row) {
-                WizardOutcome::UseCloudCatalog => {
-                    self.active_modal = None;
-                    return InputOutcome::Action(
-                        crate::app::actions::Action::OpenConnectWizardForPreset(
-                            "topodrive_cloud".into(),
-                        ),
-                    );
-                }
                 WizardOutcome::Closed => {
                     self.active_modal = None;
                     return InputOutcome::Changed;

@@ -6,7 +6,7 @@ Astra connects to custom model endpoints for alternative providers, self-hosted 
 
 ## Default Models
 
-By default, Astra uses models hosted by Astra, and new sessions start with `grok-4.5`. Default models require no configuration. Authenticate with `astra login` or an API key, then start a session.
+On first launch, Astra opens a provider configuration TUI. Choose a model provider and supply its API key. No Astra account is required. Run `astra configure` or `/connect` to change the provider.
 
 List all available models:
 
@@ -193,7 +193,7 @@ Astra resolves the API key in this order:
 
 1. The `api_key` field in the model config
 2. The environment variable(s) named by `env_key` — a single string or an array of names. The first set, non-empty value wins (for example `env_key = ["ANTHROPIC_AUTH_TOKEN", "LC_ANTHROPIC_AUTH_TOKEN"]` for SSH `LC_*` forwarding)
-3. Your signed-in session token (from `astra login`), for a model with no `api_key`/`env_key` of its own
+3. A legacy account token is not used by the provider-only CLI.
 4. The `XAI_API_KEY` environment variable (global fallback; Astra also accepts `ASTRA_CODE_XAI_API_KEY` for backward compatibility)
 
 ### Context Window
@@ -405,7 +405,7 @@ When you use `[endpoints]` with partial model overrides, Astra inherits the `bas
 
 ### Auth Behavior
 
-When you set `models_base_url`, Astra uses API key auth (`Authorization: Bearer`) instead of session auth. You do not need `astra login` -- the API key is enough.
+When you set `models_base_url`, Astra uses API key auth (`Authorization: Bearer`) instead of session auth. The API key is enough.
 
 ---
 

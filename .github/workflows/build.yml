@@ -116,7 +116,10 @@ jobs:
         run: |
           $protocDir = "$env:TEMP\protoc-29.3"
           $zip = "$env:TEMP\protoc-29.3.zip"
-          curl.exe -sSL -o $zip "https://gh-proxy.com/https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip"
+          curl.exe --fail --location --retry 3 -o $zip "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip"
+          if ($LASTEXITCODE -ne 0) {
+            throw "protoc download failed"
+          }
           Expand-Archive -Path $zip -DestinationPath $protocDir -Force
           "PROTOC=$protocDir\bin\protoc.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
@@ -156,6 +159,22 @@ jobs:
           "$binary" --version
           echo "GROK_TOOLS_BUNDLE_RG_PATH=$binary" >> "$GITHUB_ENV"
 
+      - name: Compute release tag
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+            echo "RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+            echo "ASTRA_RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          else
+            BASE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/codegen/xai-grok-pager-bin/Cargo.toml | head -1)"
+            if [ -z "$BASE_VERSION" ]; then
+              BASE_VERSION="0.0.0"
+            fi
+            echo "RELEASE_TAG=v${BASE_VERSION}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+            echo "ASTRA_RELEASE_TAG=v${BASE_VERSION}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          fi
+
       - name: Build release binary
         run: cargo build -p xai-grok-pager-bin --locked --release --target ${{ matrix.target }}
 
@@ -165,20 +184,6 @@ jobs:
         working-directory: target/${{ matrix.target }}/release
         shell: bash
         run: ./${{ matrix.binary }} --version
-
-      - name: Compute release tag
-        id: version
-        shell: bash
-        run: |
-          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
-          else
-            BASE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/codegen/xai-grok-pager-bin/Cargo.toml | head -1)"
-            if [ -z "$BASE_VERSION" ]; then
-              BASE_VERSION="0.0.0"
-            fi
-            echo "RELEASE_TAG=v${BASE_VERSION}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-          fi
 
       - name: Package archive + checksum
         working-directory: target/${{ matrix.target }}/release
@@ -217,91 +222,10 @@ jobs:
             target/${{ matrix.target }}/release/astra-*.sha256
           if-no-files-found: error
 
-  # astra-auth: the official site + account/auth API server (Rust port of the
-  # Go astra-auth). Deployed on the site's Linux host, so we only build the
-  # Linux targets — the CLI matrix above covers the desktop platforms.
-  astra-auth:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            binary: astra-auth
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            binary: astra-auth
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain (pinned)
-        uses: dtolnay/rust-toolchain@1.94.0
-        with:
-          components: rustfmt, clippy
-          targets: ${{ matrix.target }}
-
-      - name: Enable Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          cache-directories: |
-            ~/.cargo/registry
-            ~/.cargo/git
-
-      - name: Build release binary
-        run: cargo build -p astra-auth --locked --release --target ${{ matrix.target }}
-
-      - name: Smoke test the built binary
-        working-directory: target/${{ matrix.target }}/release
-        shell: bash
-        run: ./${{ matrix.binary }} --version
-
-      - name: Compute release tag
-        id: version
-        shell: bash
-        run: |
-          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
-          else
-            BASE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/codegen/xai-grok-pager-bin/Cargo.toml | head -1)"
-            if [ -z "$BASE_VERSION" ]; then
-              BASE_VERSION="0.0.0"
-            fi
-            echo "RELEASE_TAG=v${BASE_VERSION}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-          fi
-
-      - name: Package archive + checksum
-        working-directory: target/${{ matrix.target }}/release
-        shell: bash
-        run: |
-          set -euo pipefail
-          REF_NAME="${RELEASE_TAG:-${GITHUB_REF_NAME:-dev}}"
-          ARTIFACT="astra-auth-${REF_NAME}-${{ matrix.target }}"
-          # The matrix binary is already named `astra-auth`; only rename when
-          # it differs (cp refuses source == destination).
-          if [ "${{ matrix.binary }}" != "astra-auth" ]; then
-            cp "${{ matrix.binary }}" astra-auth
-          fi
-          tar -czf "${ARTIFACT}.tar.gz" astra-auth
-          sha256sum "${ARTIFACT}.tar.gz" > "${ARTIFACT}.tar.gz.sha256"
-
-      - name: Upload release archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: astra-auth-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/astra-auth-*.tar.gz
-            target/${{ matrix.target }}/release/astra-auth-*.sha256
-          if-no-files-found: error
-
   # Windows MSI installer (double-click install for end users).
   #
-  # Deliberately a separate job from the `build` matrix: a WiX or packaging
-  # failure must never block the release of the five existing platform
-  # archives. The `release` job below treats this job's result as optional.
+  # Separate job for WiX. Publishing waits for the MSI as well as the
+  # five CLI archives so the advertised latest MSI URL always exists.
   msi:
     runs-on: windows-latest
     permissions:
@@ -340,7 +264,10 @@ jobs:
         run: |
           $protocDir = "$env:TEMP\protoc-29.3"
           $zip = "$env:TEMP\protoc-29.3.zip"
-          curl.exe -sSL -o $zip "https://gh-proxy.com/https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip"
+          curl.exe --fail --location --retry 3 -o $zip "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip"
+          if ($LASTEXITCODE -ne 0) {
+            throw "protoc download failed"
+          }
           Expand-Archive -Path $zip -DestinationPath $protocDir -Force
           "PROTOC=$protocDir\bin\protoc.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
@@ -403,6 +330,11 @@ jobs:
           # the run number instead: MajorUpgrade only needs it to increase
           # monotonically across releases.
           echo "MSI_VERSION=${BASE_VERSION%.*}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "ASTRA_RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "ASTRA_RELEASE_TAG=v${BASE_VERSION}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          fi
           # The asset name is deliberately stable across releases so that
           # /releases/latest/download/astra-x86_64-pc-windows-msvc.msi always
           # resolves to the newest installer. The version itself lives inside
@@ -445,13 +377,12 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build, astra-auth, msi]
+    needs: [build, msi]
     runs-on: ubuntu-latest
     # Auto-publish a new release after every successful CI run on main, and
     # keep the manual tag-push flow (`v*`) working unchanged.
-    # The MSI job is optional: if packaging fails, the five platform archives
-    # still ship and the release is published without the .msi.
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && needs.build.result == 'success' && needs.astra-auth.result == 'success' && needs.msi.result != 'cancelled' }}
+    # Never expose a latest release with an incomplete installation matrix.
+    if: ${{ success() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     permissions:
       contents: write
     steps:
@@ -467,7 +398,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           else
             BASE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/codegen/xai-grok-pager-bin/Cargo.toml | head -1)"
             if [ -z "$BASE_VERSION" ]; then
@@ -476,15 +407,47 @@ jobs:
             echo "tag=v${BASE_VERSION}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: ${{ steps.version.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/**/*.tar.gz
-            dist/**/*.zip
-            dist/**/*.msi
-            dist/**/*.sha256
+      - name: Validate all release packages
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p publish
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
+            ext=tar.gz
+            [[ "$target" != *-windows-* ]] || ext=zip
+            asset="astra-${TAG}-${target}.${ext}"
+            dir="dist/astra-$target"
+            (cd "$dir" && test -s "$asset" && sha256sum -c "$asset.sha256")
+            cp "$dir/$asset" "$dir/$asset.sha256" publish/
+          done
+          asset=astra-x86_64-pc-windows-msvc.msi
+          dir=dist/astra-msi-x86_64-pc-windows-msvc
+          (cd "$dir" && test -s "$asset" && sha256sum -c "$asset.sha256")
+          cp "$dir/$asset" "$dir/$asset.sha256" publish/
+
+      - name: Publish verified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never replace a published release. A retry may resume a draft.
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo "Release $TAG is already published; verifying existing asset names."
+              gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
+              (cd publish && printf '%s\n' *) | sort > expected
+              diff -u expected actual
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --draft
+          fi
+          gh release upload "$TAG" publish/* --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > actual
+          (cd publish && printf '%s\n' *) | sort > expected
+          diff -u expected actual
+          gh release edit "$TAG" --draft=false --latest

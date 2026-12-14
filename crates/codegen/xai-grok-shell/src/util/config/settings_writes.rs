@@ -490,6 +490,20 @@ pub const CUSTOM_MODEL_PROVIDER_PRESETS: &[CustomModelProviderPreset] = &[
         injects_think_tags: false,
     },
     CustomModelProviderPreset {
+        id: "openrouter",
+        label: "OpenRouter",
+        api_backend: "chat_completions",
+        base_url: "https://openrouter.ai/api/v1",
+        injects_think_tags: false,
+    },
+    CustomModelProviderPreset {
+        id: "xai",
+        label: "xAI",
+        api_backend: "chat_completions",
+        base_url: "https://api.x.ai/v1",
+        injects_think_tags: false,
+    },
+    CustomModelProviderPreset {
         id: "custom",
         label: "Other (custom URL)",
         api_backend: "chat_completions",

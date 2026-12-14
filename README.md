@@ -22,7 +22,7 @@ Protocol (ACP).
 [Contributing](#contributing) ·
 [License](#license)
 
-**Learn more about Astra at [astra CLI](https://example.invalid/cli)**
+**[Download Astra from GitHub Releases](https://github.com/kevenhu001-cyber/astra-code-v3/releases/latest)**
 
 This repository contains the Rust source for the `astra` CLI/TUI and its agent
 runtime. It is synced periodically from the Astra monorepo.
@@ -36,7 +36,10 @@ for the version of the code present in this tree.
 
 ## Installing the released binary
 
-Prebuilt binaries are published for macOS, Linux, and Windows:
+Prebuilt binaries are published for macOS (Intel and Apple Silicon),
+Linux (x86-64 and ARM64), and Windows (x86-64; Windows 11 ARM64 uses x64
+emulation). The commands below resolve the latest complete GitHub Release
+and verify the downloaded archive against its SHA-256 checksum.
 
 **macOS / Linux (Terminal)**
 
@@ -58,8 +61,11 @@ itself for uninstall. Do not run both installers at once — pick one.
 
 After installation, open a new terminal and run `astra --version` to verify.
 
-See the [changelog](https://example.invalid/changelog) for the latest fixes,
-features, and improvements in each release.
+Run `astra` to configure a provider on first launch (no account needed).
+See the [latest release and changelog](https://github.com/kevenhu001-cyber/astra-code-v3/releases/latest)
+for the current version, checksums, and direct downloads. The build workflow
+automatically publishes the release after all five platform archives and the
+Windows MSI have been built and verified.
 
 ## Uninstalling
 
@@ -114,14 +120,16 @@ cargo build -p xai-grok-pager-bin --release  # release binary: target/release/as
 cargo check -p xai-grok-pager-bin            # fast validation
 ```
 
-The binary artifact is named `astra`. On first launch it opens your browser to
-authenticate — see the
-[authentication guide](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
+The binary artifact is named `astra`. Run it to start the provider setup
+TUI on first launch — **no Astra account or browser login is required**.
+Choose a provider, paste its API key, and select a model. The public
+[models.dev](https://models.dev/) directory (Ctrl+D) fills compatible
+provider endpoints and models; custom URLs and manually entered model IDs
+also work offline. Run `astra configure` at any time, or `/connect` in an
+existing session (restart after saving). See the
+[provider configuration guide](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
 
 ## Documentation
-
-Full online documentation is available at
-[docs example](https://example.invalid/docs).
 
 The user guide ships with the pager crate:
 [`crates/codegen/xai-grok-pager/docs/user-guide/`](crates/codegen/xai-grok-pager/docs/user-guide/)

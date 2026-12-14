@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-fn connect_defaults_to_account_provider_without_custom_model_write() {
+fn connect_defaults_to_api_key_provider_without_custom_model_write() {
     let mut app = test_app_with_agent();
     app.active_view = ActiveView::Agent(AgentId(0));
     let effects = dispatch(Action::OpenConnectWizard, &mut app);
@@ -12,7 +12,7 @@ fn connect_defaults_to_account_provider_without_custom_model_write() {
     else {
         panic!("connect wizard should be open");
     };
-    assert!(state.is_cloud());
+    assert_eq!(state.current_preset_id(), "openai");
     assert!(state.api_key.is_empty());
 }
 
@@ -46,41 +46,6 @@ fn connect_from_welcome_parks_the_request_and_replays_it_once_a_session_is_activ
         ),
         "connect must open the guided wizard, not no-op"
     );
-}
-
-#[test]
-fn connect_account_provider_opens_live_model_picker() {
-    let mut app = test_app_with_agent();
-    app.active_view = ActiveView::Agent(AgentId(0));
-    app.auth_state = AuthState::Done;
-    app.is_api_key_auth = false;
-    let id = acp::ModelId::new("admin-model");
-    app.agents
-        .get_mut(&AgentId(0))
-        .unwrap()
-        .session
-        .models
-        .available
-        .insert(
-            id.clone(),
-            acp::ModelInfo::new(id, "Admin Model")
-                .description("$1 input / $2 output per 1M tokens"),
-        );
-    let effects = dispatch(
-        Action::OpenConnectWizardForPreset("topodrive_cloud".into()),
-        &mut app,
-    );
-    assert!(
-        effects.is_empty(),
-        "opening account models must not persist a BYOK config"
-    );
-    let Some(crate::views::modal::ActiveModal::Settings { state }) =
-        &app.agents[&AgentId(0)].active_modal
-    else {
-        panic!("account provider should open the live settings picker");
-    };
-    assert_eq!(state.pager_snapshot.available_models.len(), 1);
-    assert!(state.model_descriptions["Admin Model"].contains("$1"));
 }
 
 /// `Action::ToggleVimMode` flips the active agent's `vim_mode` field and the in-process pager cache (`load_vim_mode`) that seeds future agents.

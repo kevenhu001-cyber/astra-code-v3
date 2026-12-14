@@ -572,9 +572,9 @@ astra -p "Run the test suite" --yolo
 For headless use, authenticate with one of:
 
 - **`XAI_API_KEY`**: simplest for CI. See [Environment Variables](#environment-variables-for-headless) above.
-- **`astra login --device-auth`** (or `--device-code`): no browser needed on the target machine.
+- **`astra configure`**: run the provider wizard before launching headless scripts.
   See [Authentication > Device Code Flow](02-authentication.md#device-code-flow).
-- **`astra login`**: browser-based OAuth2 on machines with a GUI.
+- **Provider API key**: set the model’s `env_key` or `api_key` in config.toml. No account login is required.
 
 If you've previously logged in, cached credentials are used automatically.
 

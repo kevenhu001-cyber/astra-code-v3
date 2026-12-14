@@ -1140,11 +1140,11 @@ mod slash_menu_enter_tests {
 
     #[test]
     fn enter_sends_highlighted_command_not_typed_prefix() {
-        let mut agent = agent_with_slash("/log");
-        select_display(&mut agent, "/login");
+        let mut agent = agent_with_slash("/con");
+        select_display(&mut agent, "/connect");
         let outcome = agent.handle_prompt_key_for_test(&enter());
         assert!(
-            matches!(outcome, InputOutcome::Action(Action::SendPrompt(ref text)) if text == "/login"),
+            matches!(outcome, InputOutcome::Action(Action::SendPrompt(ref text)) if text == "/connect"),
             "got {outcome:?}; prompt={:?}",
             agent.prompt.text()
         );
@@ -1152,7 +1152,7 @@ mod slash_menu_enter_tests {
 
     #[test]
     fn enter_keeps_typed_alias_when_that_command_is_highlighted() {
-        let mut agent = agent_with_slash("/log");
+        let mut agent = agent_with_slash("/con");
         let display = agent
             .prompt
             .slash_snapshot()

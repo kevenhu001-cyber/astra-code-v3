@@ -53,12 +53,11 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
     let (entrypoint, interactivity) = match command {
         Some(Command::Agent(_)) => return None,
         Some(Command::Dashboard) => return None,
-        Some(Command::Login { .. }) => (Entrypoint::Cli, Interactivity::Interactive),
+        Some(Command::Configure) => (Entrypoint::Cli, Interactivity::Interactive),
         Some(
             Command::Inspect { .. }
             | Command::Doctor(_)
             | Command::Leader(_)
-            | Command::Logout
             | Command::Mcp(_)
             | Command::Plugin(_)
             | Command::Memory(_)
@@ -95,11 +94,10 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
         | Some(Command::Models)
         | Some(Command::Worktree(_)) => true,
         Some(
-            Command::Inspect { .. }
+            Command::Configure
+            | Command::Inspect { .. }
             | Command::Doctor(_)
             | Command::Leader(_)
-            | Command::Logout
-            | Command::Login { .. }
             | Command::Mcp(_)
             | Command::Plugin(_)
             | Command::Memory(_)
@@ -648,7 +646,6 @@ async fn workspace_start(
     restart: bool,
     remote_settings: Option<xai_grok_shell::util::config::RemoteSettings>,
 ) -> Result<()> {
-    use xai_grok_login::ensure_authenticated;
     xai_grok_shell::util::config::set_remote_campaigns_from_settings(remote_settings.as_ref());
     let raw_config = xai_grok_shell::config::load_effective_config()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
@@ -668,14 +665,9 @@ async fn workspace_start(
              Enable it with `[cli] use_leader = true` in ~/.astra/config.toml, or pass --leader."
         );
     }
-    ensure_authenticated(
-        &agent_config.grok_com_config,
-        agent_config.login_device_flow,
-        agent_config.endpoints.proxy_url(),
-        false,
-        Some("No cached credentials found. Run `astra login` first."),
-    )
-    .await?;
+    if !xai_grok_shell::cli_models::provider_configured(&agent_config) {
+        anyhow::bail!("No model provider configured. Run `astra configure` first.");
+    }
     let env_urls = LeaderEnvUrls::from(&agent_config.grok_com_config);
     let capabilities = ClientCapabilities {
         client_version: Some(PAGER_CLIENT_VERSION.to_string()),
@@ -1556,12 +1548,7 @@ async fn run_agent_command(
         Some(AgentCmd::Headless(a)) => {
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&a, &mut agent_config);
-            run_headless(
-                &agent_config,
-                agent_args.reauthenticate,
-                agent_memory_config,
-            )
-            .await
+            run_headless(&agent_config, false, agent_memory_config).await
         }
         Some(AgentCmd::Serve(a)) => {
             let mut agent_config = agent_config.clone();
@@ -1637,12 +1624,7 @@ async fn run_agent_command(
         None => {
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&agent_args.headless, &mut agent_config);
-            run_headless(
-                &agent_config,
-                agent_args.reauthenticate,
-                agent_memory_config,
-            )
-            .await
+            run_headless(&agent_config, false, agent_memory_config).await
         }
     }
 }
@@ -2111,6 +2093,30 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
     } else {
         xai_grok_workspace::permission::ClientType::Generic
     });
+    // Configure before any agent, ACP connection, remote settings or account flow.
+    if matches!(args.command, Some(Command::Configure)) {
+        xai_grok_pager::provider_setup::run().await?;
+        return Ok(());
+    }
+    if is_interactive || matches!(args.command, Some(Command::Dashboard)) {
+        let config =
+            xai_grok_shell::config::load_agent_config_disk_only().map_err(anyhow::Error::msg)?;
+        if config.grok_com_config.api_key_auth_disabled()
+            || matches!(
+                config.grok_com_config.preferred_method,
+                Some(xai_grok_login::PreferredAuthMethod::Oidc)
+            )
+        {
+            anyhow::bail!(
+                "Astra uses provider credentials only. The current configuration or administrator policy requires account login; use an API-key-enabled configuration."
+            );
+        }
+        if !xai_grok_shell::cli_models::provider_configured(&config) {
+            if !xai_grok_pager::provider_setup::run().await? {
+                return Ok(());
+            }
+        }
+    }
     schedule_startup_prewarm();
     args.pin_local_resume_target()?;
     let saved_profile = args.saved_resume_profile();
@@ -2321,38 +2327,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 )
                 .await;
             }
-            Command::Login {
-                legacy: _,
-                oauth,
-                device_auth,
-                devbox,
-            } => {
-                init_tracing_simple("cli");
-                let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                let config = xai_grok_shell::config::load_agent_config_disk_only()
-                    .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                let authenticated = xai_grok_login::run_cli_login(
-                    config.grok_com_config.clone(),
-                    config.login_device_flow,
-                    config.endpoints.proxy_url(),
-                    oauth,
-                    device_auth,
-                    devbox,
-                    |auth_manager| {
-                        xai_grok_shell::agent::init::update_telemetry_config(&config, auth_manager)
-                    },
-                )
-                .await?;
-                xai_grok_shell::agent::init::apply_post_login_config(authenticated).await?;
-                println!();
-                xai_grok_shell::instrumentation::finalize_and_exit(0);
-            }
-            Command::Logout => {
-                init_tracing_simple("cli");
-                let config = xai_grok_shell::config::load_agent_config_disk_only()
-                    .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                xai_grok_shell::agent::init::run_cli_logout(&config.grok_com_config)?;
-                xai_grok_shell::instrumentation::finalize_and_exit(0);
+            Command::Configure => {
+                xai_grok_pager::provider_setup::run().await?;
+                return Ok(());
             }
             Command::Wrap(ref wrap_args) => {
                 return xai_grok_pager::wrap_cmd::run(wrap_args);

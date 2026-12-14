@@ -15,14 +15,15 @@ pub enum AuthStatus {
     NotAuthenticated,
 }
 impl AuthStatus {
-    /// Banner status precedence: env key, then session, then BYOK, then deployment, then none.
-    /// Differs from sampling (`resolve_credentials`: BYOK, then session, then env) so a logged-in user sees the login host.
+    /// Banner status precedence: env key, then a permitted legacy session, then BYOK, then deployment, then none.
     /// BYOK uses [`crate::agent::auth_method::should_advertise_xai_api_key`] so `disable_api_key_auth` is honored.
     pub fn resolve(agent_config: &AgentConfig) -> Self {
         if crate::agent::auth_method::has_xai_api_key_env() {
             return Self::ApiKey;
         }
-        if agent_config.create_auth_manager().current().is_some() {
+        if !agent_config.grok_com_config.blocks_automatic_oidc()
+            && agent_config.create_auth_manager().current().is_some()
+        {
             let backend = xai_grok_login::backend::ActiveAuthBackend::default();
             return Self::LoggedIn(xai_grok_login::backend::AuthBackend::login_host(
                 &backend,
@@ -45,6 +46,33 @@ impl AuthStatus {
         Self::NotAuthenticated
     }
 }
+/// Is a provider ready without using any Astra account session?
+pub fn provider_configured(config: &AgentConfig) -> bool {
+    if config.grok_com_config.api_key_auth_disabled()
+        || matches!(
+            config.grok_com_config.preferred_method,
+            Some(xai_grok_login::PreferredAuthMethod::Oidc)
+        )
+    {
+        return false;
+    }
+    if crate::agent::auth_method::has_xai_api_key_env()
+        || xai_grok_login::read_api_key(&crate::util::grok_home::grok_home())
+            .is_some_and(|key| !key.trim().is_empty())
+    {
+        return true;
+    }
+    let models = crate::agent::config::resolve_model_list(config, None);
+    if let Some(default) = config.models.default.as_deref()
+        && let Some(entry) = models.get(default)
+    {
+        return entry.has_own_credentials();
+    }
+    models
+        .values()
+        .any(crate::agent::config::ModelEntry::has_own_credentials)
+}
+
 /// Fetch model state (available models and the default) over an ACP channel.
 pub async fn list_models(
     acp_tx: &AcpAgentTx,
@@ -267,7 +295,7 @@ mod tests {
     }
     #[test]
     #[serial]
-    fn resolve_priority_session_over_byok_and_deployment() {
+    fn resolve_provider_pin_ignores_legacy_session() {
         let (_dir, _g) = isolate_auth_sources();
         let json = serde_json::to_string(&session_credential()).unwrap();
         let _auth = EnvGuard::set("GROK_AUTH", &json);
@@ -275,7 +303,7 @@ mod tests {
         let cfg = config_from_toml(&byok_and_deployment_toml(dm));
         assert_eq!(
             AuthStatus::resolve(&cfg),
-            AuthStatus::LoggedIn(prod_ws_host())
+            AuthStatus::ModelCredentials(dm.to_owned())
         );
     }
     #[test]

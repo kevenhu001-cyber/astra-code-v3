@@ -16,7 +16,11 @@ if ($arch -eq "x86" -and $env:PROCESSOR_ARCHITEW6432) {
 }
 switch ($arch) {
   "AMD64" { $targetArch = "x86_64" }
-  "ARM64" { $targetArch = "aarch64" }
+  "ARM64" {
+    # Windows 11 on Arm can run the published x64 binary via emulation.
+    $targetArch = "x86_64"
+    Write-Host "Installing the Windows x64 build (requires x64 emulation on ARM64)."
+  }
   default { throw "Unsupported architecture: $arch" }
 }
 
@@ -99,25 +103,20 @@ try {
     throw "Failed to download $asset from all sources"
   }
 
-  # Extract zip — contents may be nested under astra/ subdirectory
+  # Verify the official checksum before extraction. A failed or missing
+  # checksum is never treated as permission to install an executable.
+  if (-not (Get-FileWithRetry -Uri "$ghBaseUrl/$asset.sha256" -OutFile (Join-Path $tmp "astra.zip.sha256") -MaxAttempts 3 -TimeoutSec 30)) {
+    throw "Unable to download the official SHA-256 checksum"
+  }
+  $expected = ((Get-Content (Join-Path $tmp "astra.zip.sha256") -Raw).Trim() -split '\s+')[0]
+  $actual = (Get-FileHash (Join-Path $tmp "astra.zip") -Algorithm SHA256).Hash
+  if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $expected -ne $actual) {
+    throw "Checksum verification failed for $asset"
+  }
+
+  # Extract verified zip — contents may be nested under astra/ subdirectory.
   $extractDir = Join-Path $tmp "extract"
   Expand-Archive -Path (Join-Path $tmp "astra.zip") -DestinationPath $extractDir -Force
-
-  # Verify the download against the published SHA-256 checksum when available.
-  # The checksum is a small text file fetched from GitHub; if unreachable we
-  # warn but do not block installation.
-  $checksumOk = $false
-  if (Get-FileWithRetry -Uri "$ghBaseUrl/$asset.sha256" -OutFile (Join-Path $tmp "astra.zip.sha256") -MaxAttempts 2 -TimeoutSec 30) {
-    $expected = (Get-Content (Join-Path $tmp "astra.zip.sha256") -Raw).Split(' ')[0].Trim()
-    $actual = (Get-FileHash (Join-Path $tmp "astra.zip") -Algorithm SHA256).Hash.ToLower()
-    $checksumOk = ($expected -and $expected.ToLower() -eq $actual)
-    if (-not $checksumOk) {
-      Write-Warning "Checksum mismatch; the downloaded file may be corrupted."
-    }
-  }
-  if (-not $checksumOk) {
-    Write-Warning "Checksum verification skipped or failed; proceeding without verification."
-  }
 
   # Find the astra.exe inside the archive.
   $exe = Get-ChildItem -Path $extractDir -Filter "astra.exe" -Recurse | Select-Object -First 1
@@ -150,10 +149,11 @@ try {
     Write-Host ""
     Write-Host "VS Code: quit VS Code completely and reopen it, then open a new terminal."
     Write-Host "Other apps: restart them so they pick up the new PATH."
-    Write-Host "This terminal already works: 'astra version' below."
+    Write-Host "This terminal already works: 'astra --version' below."
   }
 
-  & $astra version
+  & $astra --version
+  if ($LASTEXITCODE -ne 0) { throw "Installed Astra executable failed its version check" }
   Write-Host "Astra installed: $InstallDir\astra.exe"
   Write-Host "Prefer a graphical install? Download the .msi from https://github.com/$Repo/releases/latest/download/astra-x86_64-pc-windows-msvc.msi"
 } finally {

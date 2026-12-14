@@ -56,7 +56,7 @@ astra clone <url> [dir]
 The default is a depth-1 checkout of the selected branch. Pass `--full-history`
 for a complete clone. Clone enablement is independent of session / `-w` Grove
 worktrees. Git credentials for the remote come from the Grove daemon, not from
-the Astra sign-in below — see [astra clone](27-astra-clone.md#authentication)
+the model provider configuration below — see [astra clone](27-astra-clone.md#authentication)
 and [Configuration reference](26-config-reference.md).
 
 ---
@@ -69,22 +69,30 @@ Start Astra by running:
 astra
 ```
 
-On first launch, Astra opens your browser to authenticate with astracode.topodrive.top. After you sign in, Astra stores your credentials in `~/.astra/auth.json`, where they persist across sessions. Astra refreshes your credentials automatically and prompts you to sign in again when they can no longer be renewed.
+On first launch, Astra opens a terminal-based provider setup. No account or
+browser sign-in is required. Choose a provider, enter its API key (if needed),
+and select a model. Press Ctrl+D to browse models.dev, Ctrl+E to edit the
+endpoint and API protocol, and Ctrl+S to save.
 
-If you prefer API key authentication (e.g., for CI/CD or environments without a browser), set the `XAI_API_KEY` environment variable instead:
+To change providers later, run `astra configure` or use `/connect` in an
+existing session. Restart Astra after saving changes from a session.
+
+For CI/CD or other non-interactive environments, use an existing provider
+configuration or set the `XAI_API_KEY` environment variable for xAI:
 
 ```bash
 export XAI_API_KEY="xai-..."
 astra
 ```
 
-See [Authentication](02-authentication.md) for the Astra sign-in flow and external auth providers.
+See [Provider setup](02-authentication.md) for custom URLs, model discovery
+and non-interactive configuration.
 
 ---
 
 ## Basic Interaction
 
-Once authenticated, Astra presents a full-screen TUI with two main areas:
+Once a provider is configured, Astra presents a full-screen TUI with two main areas:
 
 - **Scrollback** -- the conversation history showing your prompts, Astra's responses, tool calls, file edits, and more.
 - **Prompt** -- the input area at the bottom where you type messages.
@@ -262,7 +270,7 @@ Deeper files take precedence. Astra also reads `CLAUDE.md` files for compatibili
 
 | Document | What You Will Learn |
 |----------|-------------------|
-| [Authentication](02-authentication.md) | Astra sign-in, device code flow, external auth |
+| [Provider setup](02-authentication.md) | Presets, models.dev, custom endpoints, API keys |
 | [Keyboard Shortcuts](03-keyboard-shortcuts.md) | Complete reference for all key bindings |
 | [Slash Commands](04-slash-commands.md) | All available `/` commands |
 | [Configuration](05-configuration.md) | config.toml, pager.toml, environment variables |

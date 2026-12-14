@@ -386,6 +386,24 @@ fn apply_custom_model_fields(root: &mut TomlValue, fields: &[(&str, &str)]) -> R
         *entry = TomlValue::Table(TomlMap::new());
     }
     let entry_table = entry.as_table_mut().expect("model entry must be a table");
+    if fields.iter().any(|(field, _)| *field == "base_url")
+        && fields.iter().any(|(field, _)| *field == "api_key")
+        && fields.iter().any(|(field, _)| *field == "model")
+    {
+        for field in [
+            "env_key",
+            "auth_provider",
+            "model_provider",
+            "api_base_url",
+            "auth_scheme",
+            "mtls_cert_dir",
+            "extra_headers",
+            "env_http_headers",
+            "query_params",
+        ] {
+            entry_table.remove(field);
+        }
+    }
     for (field, value) in fields {
         if value.is_empty() {
             entry_table.remove(*field);

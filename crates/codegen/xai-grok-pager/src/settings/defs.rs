@@ -318,6 +318,16 @@ const CUSTOM_MODEL_PROVIDER_CHOICES: &[EnumChoice] = &[
         description: "Z.AI /api/paas/v4 endpoint.",
     },
     EnumChoice {
+        canonical: "openrouter",
+        display: "OpenRouter",
+        description: "OpenAI-compatible API endpoint.",
+    },
+    EnumChoice {
+        canonical: "xai",
+        display: "xAI",
+        description: "OpenAI-compatible API endpoint.",
+    },
+    EnumChoice {
         canonical: "custom",
         display: "Other (custom URL)",
         description: "Any OpenAI-compatible endpoint; you supply the base URL.",

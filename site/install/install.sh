@@ -35,7 +35,7 @@ esac
 # Fetch latest release version from GitHub API
 echo "Fetching latest release info..."
 LATEST_URL="https://api.github.com/repos/$REPO/releases/latest"
-TAG=$(curl -fsSL "$LATEST_URL" | grep "\"tag_name\"" | sed -E "s/.*\"tag_name\": *\"([^\"]+)\".*/\1/")
+TAG=$(curl -fsSL --retry 3 --connect-timeout 15 "$LATEST_URL" | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')
 if [ -z "$TAG" ]; then
   echo "error: failed to fetch latest release version" >&2
   exit 1
@@ -54,7 +54,8 @@ tmpdir="$(mktemp -d)"
 trap "rm -rf \"\$tmpdir\"" EXIT HUP INT TERM
 
 download_with_retry() {
-  local url="$1" out="$2"
+  url="$1"
+  out="$2"
   curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 300 "$url" -o "$out"
 }
 
@@ -68,21 +69,24 @@ else
   exit 1
 fi
 
-curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$GH_URL/$asset.sha256" -o "$tmpdir/$asset.sha256" 2>/dev/null || true
-
-# Verify the download against the published SHA-256 checksum.
+# Only trust checksums from the official GitHub release. Never install an
+# unverified executable, even if the archive was obtained from a mirror.
+if ! download_with_retry "$GH_URL/$asset.sha256" "$tmpdir/$asset.sha256"; then
+  echo "error: unable to download the official SHA-256 checksum" >&2
+  exit 1
+fi
+expected=$(awk 'NR == 1 {print $1}' "$tmpdir/$asset.sha256")
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$tmpdir" && sha256sum -c "$asset.sha256") || {
-    echo "error: checksum verification failed for $asset" >&2
-    exit 1
-  }
+  actual=$(sha256sum "$tmpdir/$asset" | awk '{print $1}')
 elif command -v shasum >/dev/null 2>&1; then
-  (cd "$tmpdir" && shasum -a 256 -c "$asset.sha256") || {
-    echo "error: checksum verification failed for $asset" >&2
-    exit 1
-  }
+  actual=$(shasum -a 256 "$tmpdir/$asset" | awk '{print $1}')
 else
-  echo "warning: no sha256 tool found; skipping checksum verification" >&2
+  echo "error: sha256sum or shasum is required to verify the download" >&2
+  exit 1
+fi
+if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+  echo "error: checksum verification failed for $asset" >&2
+  exit 1
 fi
 
 tar -xzf "$tmpdir/$asset" -C "$tmpdir"
@@ -92,6 +96,8 @@ install -m 0755 "$tmpdir/astra" "$INSTALL_DIR/astra"
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
+    # Ensure at least a login-shell configuration exists on a fresh account.
+    [ -f "$HOME/.profile" ] || touch "$HOME/.profile"
     for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
       [ -f "$rc" ] || continue
       grep -Fq "$INSTALL_DIR" "$rc" 2>/dev/null && continue
@@ -101,14 +107,14 @@ case ":$PATH:" in
     ;;
 esac
 
-# Make `astra` available in the current shell too.
+# Make `astra` available in this installer process for verification.
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
     export PATH="$INSTALL_DIR:$PATH"
-    echo "Updated PATH for this shell."
+    echo "Open a new terminal or add $INSTALL_DIR to PATH in your current shell."
     ;;
 esac
 
-"$INSTALL_DIR/astra" version
+"$INSTALL_DIR/astra" --version
 echo "Astra installed: $INSTALL_DIR/astra"

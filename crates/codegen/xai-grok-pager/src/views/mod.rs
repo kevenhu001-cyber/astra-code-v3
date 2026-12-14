@@ -38,6 +38,7 @@ pub mod privacy_banner;
 pub mod progress_bar;
 pub mod prompt_suggestion;
 pub mod prompt_widget;
+mod provider_catalog;
 pub mod question_view;
 pub mod queue_pane;
 pub mod rewind;

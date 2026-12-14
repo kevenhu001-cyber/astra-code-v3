@@ -1813,8 +1813,8 @@ mod tests {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         let meta = serde_json::json!({
             "scope": "plugin",
-            "path": "/plugins/acme/skills/login/SKILL.md",
-            "bareName": "login",
+            "path": "/plugins/acme/skills/compact/SKILL.md",
+            "bareName": "compact",
             "pluginName": "acme",
         })
         .as_object()
@@ -1822,26 +1822,26 @@ mod tests {
         .unwrap();
         ctrl.registry_mut()
             .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
-                "acme:login".to_string(),
-                "Acme account login".to_string(),
+                "acme:compact".to_string(),
+                "Acme account compact".to_string(),
             )
             .meta(meta)]);
 
         let state = SlashState::default();
         let models = ModelState::default();
-        ctrl.refresh(&state, "/login", 6, &models);
+        ctrl.refresh(&state, "/compact", 8, &models);
         let snapshot = state.snapshot();
-        let login = snapshot
+        let compact = snapshot
             .matches
             .iter()
-            .find(|row| row.display == "/login")
-            .expect("builtin /login");
-        assert_eq!(login.provenance, Some(CommandProvenance::Builtin));
-        assert!(!login.description.contains("built-in"));
+            .find(|row| row.display == "/compact")
+            .expect("builtin /compact");
+        assert_eq!(compact.provenance, Some(CommandProvenance::Builtin));
+        assert!(!compact.description.contains("built-in"));
         let skill = snapshot
             .matches
             .iter()
-            .find(|row| row.display == "/acme:login")
+            .find(|row| row.display == "/acme:compact")
             .expect("qualified skill");
         assert_eq!(
             skill.provenance,
@@ -1849,19 +1849,23 @@ mod tests {
                 source: "acme".to_string()
             })
         );
-        assert_eq!(skill.description, "Acme account login");
-        assert!(ctrl.registry().get("login").is_some_and(|c| !c.is_skill()));
+        assert_eq!(skill.description, "Acme account compact");
         assert!(
             ctrl.registry()
-                .get("acme:login")
+                .get("compact")
+                .is_some_and(|c| !c.is_skill())
+        );
+        assert!(
+            ctrl.registry()
+                .get("acme:compact")
                 .is_some_and(|c| c.is_skill())
         );
 
-        ctrl.refresh(&state, "/acme:login", 11, &models);
+        ctrl.refresh(&state, "/acme:compact", 13, &models);
         let snapshot = state.snapshot();
         assert_eq!(
             snapshot.selection().map(|row| row.display.as_str()),
-            Some("/acme:login"),
+            Some("/acme:compact"),
             "exact qualified query should select the skill"
         );
     }
