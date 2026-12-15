@@ -193,3 +193,41 @@ async fn connect_wizard_default_preset_openai() {
 
     harness.quit().expect("clean quit");
 }
+
+/// An old account session is not a substitute for provider credentials.
+/// Canceling onboarding must exit before invoking any account or inference API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "PTY e2e; run with cargo test -p xai-grok-pager-pty-harness --test pty_e2e_smoke -- --ignored"]
+async fn first_launch_with_legacy_oauth_still_requires_provider() {
+    let content = ContentController::start().await.expect("start content");
+    seed_fake_oauth(&content, "previous-astra-account");
+
+    let binary = pager_binary().expect("resolve pager binary");
+    let mut harness = PtyHarness::spawn_with_content_env_ops(
+        &binary,
+        DEFAULT_ROWS,
+        DEFAULT_COLS,
+        &content,
+        &[],
+        &oauth_credential_ops(),
+    )
+    .expect("spawn pager without provider credentials");
+
+    harness
+        .wait_for_text(WIZARD_TITLE_SENTINEL, WIZARD_TIMEOUT)
+        .expect("first-run provider setup must take precedence over old account");
+    harness
+        .wait_for_text("Choose a provider", WIZARD_TIMEOUT)
+        .expect("provider selection renders");
+    assert!(!harness.contains_text(WELCOME_SCREEN_SENTINEL));
+
+    harness.inject_keys(b"\x03").expect("cancel onboarding");
+    let code = harness
+        .wait_for_exit_and_drain(WIZARD_TIMEOUT, Duration::from_secs(2))
+        .expect("cancel onboarding exits cleanly");
+    assert_eq!(code, 0);
+    assert!(
+        content.requests().is_empty(),
+        "no mock API should be contacted before a provider is configured"
+    );
+}
