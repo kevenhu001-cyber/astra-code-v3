@@ -1140,7 +1140,25 @@ mod slash_menu_enter_tests {
 
     #[test]
     fn enter_sends_highlighted_command_not_typed_prefix() {
+        let mut agent = agent_with_slash("/qui");
+        select_display(&mut agent, "/quit");
+        let outcome = agent.handle_prompt_key_for_test(&enter());
+        assert!(
+            matches!(outcome, InputOutcome::Action(Action::SendPrompt(ref text)) if text == "/quit"),
+            "got {outcome:?}; prompt={:?}",
+            agent.prompt.text()
+        );
+    }
+
+    #[test]
+    fn enter_completes_partial_connect_but_executes_exact_connect() {
         let mut agent = agent_with_slash("/con");
+        select_display(&mut agent, "/connect");
+        let outcome = agent.handle_prompt_key_for_test(&enter());
+        assert!(matches!(outcome, InputOutcome::Changed));
+        assert_eq!(agent.prompt.text(), "/connect ");
+
+        let mut agent = agent_with_slash("/connect");
         select_display(&mut agent, "/connect");
         let outcome = agent.handle_prompt_key_for_test(&enter());
         assert!(
@@ -1152,7 +1170,7 @@ mod slash_menu_enter_tests {
 
     #[test]
     fn enter_keeps_typed_alias_when_that_command_is_highlighted() {
-        let mut agent = agent_with_slash("/con");
+        let mut agent = agent_with_slash("/log");
         let display = agent
             .prompt
             .slash_snapshot()

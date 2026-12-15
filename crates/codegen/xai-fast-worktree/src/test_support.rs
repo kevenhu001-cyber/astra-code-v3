@@ -65,6 +65,10 @@ pub(crate) fn seed_source(source: &Path, ignore_lines: &str) {
         &["init", "--bare", remote.to_str().unwrap()],
     );
     xai_test_utils::git::git_init_seed(source);
+    // Some fixtures copy the repository immediately after publishing a commit.
+    // Background maintenance can rename or remove object files during that copy.
+    run_git(source, &["config", "maintenance.auto", "false"]);
+    run_git(source, &["config", "gc.auto", "0"]);
     run_git(
         source,
         &["remote", "add", "origin", remote.to_str().unwrap()],
