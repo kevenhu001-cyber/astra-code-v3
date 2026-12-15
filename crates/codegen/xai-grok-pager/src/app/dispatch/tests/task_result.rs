@@ -2993,7 +2993,7 @@ fn rollback_to_always_approve_blocked_by_policy_pin() {
 
 /// A degraded conversations lane surfaces an actionable notice instead of the misleading "No sessions found" toast.
 #[test]
-fn session_list_partial_no_oauth_surfaces_login_hint() {
+fn session_list_partial_no_oauth_explains_provider_only_mode() {
     let mut app = test_app_with_agent();
     open_session_picker_with(&mut app, vec![]);
     let _ = dispatch(
@@ -3008,9 +3008,11 @@ fn session_list_partial_no_oauth_surfaces_login_hint() {
         }),
         &mut app,
     );
+    let toast = read_toast(&app);
+    assert!(toast.contains("Remote account chats are not available in provider-only mode"));
     assert!(
-        read_toast(&app).contains("/login"),
-        "no_oauth must point at /login"
+        !toast.contains("/login"),
+        "must not recommend removed account login"
     );
 }
 

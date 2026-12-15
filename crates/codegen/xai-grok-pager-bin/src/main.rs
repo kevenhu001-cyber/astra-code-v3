@@ -2111,10 +2111,10 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 "Astra uses provider credentials only. The current configuration or administrator policy requires account login; use an API-key-enabled configuration."
             );
         }
-        if !xai_grok_shell::cli_models::provider_configured(&config) {
-            if !xai_grok_pager::provider_setup::run().await? {
-                return Ok(());
-            }
+        if !xai_grok_shell::cli_models::provider_configured(&config)
+            && !xai_grok_pager::provider_setup::run().await?
+        {
+            return Ok(());
         }
     }
     schedule_startup_prewarm();

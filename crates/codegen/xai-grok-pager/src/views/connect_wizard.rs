@@ -2569,9 +2569,11 @@ mod tests {
 
     #[test]
     fn switching_provider_does_not_reuse_secret_or_custom_endpoint() {
-        let mut s = ConnectWizardState::default();
-        s.api_key = "secret".into();
-        s.base_url = "https://old.example/v1".into();
+        let mut s = ConnectWizardState {
+            api_key: "secret".into(),
+            base_url: "https://old.example/v1".into(),
+            ..ConnectWizardState::default()
+        };
         s.set_preset(2);
         assert!(s.api_key.is_empty());
         assert_eq!(s.base_url, "https://api.anthropic.com/v1");

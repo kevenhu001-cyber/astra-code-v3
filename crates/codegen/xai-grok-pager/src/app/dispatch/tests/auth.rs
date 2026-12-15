@@ -550,7 +550,7 @@ fn cancel_login_strips_reauth_prompt_from_scrollback() {
     );
 }
 
-/// Empty `auth_methods` (the preferred_method pin is unavailable) must not invent `grok.com` or start an OIDC flow the agent did not advertise.
+/// Missing provider credentials must not start an account login or invent an authentication method.
 #[test]
 fn login_with_empty_auth_methods_fails_closed() {
     let mut app = test_app_with_agent();
@@ -572,9 +572,10 @@ fn login_with_empty_auth_methods_fails_closed() {
         matches!(
             &app.auth_state,
             AuthState::Pending { error: Some(msg) }
-                if msg.contains("preferred_method=api_key")
+                if msg.contains("No model provider credentials configured")
+                    && msg.contains("astra configure")
         ),
-        "must surface pin-unavailable error, got {:?}",
+        "must explain how to configure a provider, got {:?}",
         app.auth_state
     );
     assert!(app.login_method_id.is_none());
