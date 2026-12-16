@@ -16,9 +16,22 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Widget;
 
 use super::provider_catalog::{self, CatalogProvider};
+use xai_grok_shell::util::config::{self as provider_config, SavedProvider};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryPicker {
+    None,
+    Providers,
+    Remove,
+}
+
+enum LibraryMutation {
+    Provider(String),
+    Models,
+}
+
 use crate::theme::Theme;
 use crate::views::modal_window::{
     self as mw, ModalSizing, ModalWindowConfig, ModalWindowState, Shortcut,
@@ -348,6 +361,8 @@ pub enum ConnectHitTarget {
     ToggleAdvanced,
     FetchModelsBtn,
     OpenCatalog,
+    OpenSavedProviders,
+    RemoveModels,
     SubmitBtn,
     PresetChoice(usize),
     ProtocolChoice(usize),
@@ -397,6 +412,14 @@ pub struct ConnectWizardState {
     pub fetch_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<String>, String>>>,
 
     pub error: String,
+    // The interactive entry points enable the provider library. Credentials
+    // are persisted before discovery; enabled models reference that connection.
+    library_enabled: bool,
+    library_picker: LibraryPicker,
+    saved_providers: Vec<SavedProvider>,
+    active_provider: Option<String>,
+    save_rx: Option<tokio::sync::oneshot::Receiver<Result<LibraryMutation, String>>>,
+    library_status: String,
     // Catalog metadata is public, independent from model-provider secrets.
     catalog: Vec<CatalogProvider>,
     catalog_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<CatalogProvider>, String>>>,
@@ -453,6 +476,12 @@ impl Clone for ConnectWizardState {
             fetched_models: self.fetched_models.clone(),
             fetch_rx: None,
             error: self.error.clone(),
+            library_enabled: self.library_enabled,
+            library_picker: self.library_picker,
+            saved_providers: self.saved_providers.clone(),
+            active_provider: self.active_provider.clone(),
+            save_rx: None,
+            library_status: self.library_status.clone(),
             catalog: self.catalog.clone(),
             catalog_rx: None,
             catalog_picker: self.catalog_picker,
@@ -494,6 +523,12 @@ impl Default for ConnectWizardState {
             fetched_models: None,
             fetch_rx: None,
             error: String::new(),
+            library_enabled: false,
+            library_picker: LibraryPicker::None,
+            saved_providers: Vec::new(),
+            active_provider: None,
+            save_rx: None,
+            library_status: String::new(),
             catalog: Vec::new(),
             catalog_rx: None,
             catalog_picker: false,
@@ -507,6 +542,283 @@ impl Default for ConnectWizardState {
 }
 
 impl ConnectWizardState {
+    /// Enter the provider manager. Reopening a saved connection never asks for its key.
+    pub fn enable_provider_library(&mut self, preset: Option<&str>) {
+        self.library_enabled = true;
+        if !self.reload_providers() {
+            return;
+        }
+        if let Some(preset) = preset
+            && let Some(def) = PRESET_DEFS
+                .iter()
+                .find(|d| d.id.eq_ignore_ascii_case(preset))
+            && let Some(provider) = self
+                .saved_providers
+                .iter()
+                .find(|p| {
+                    p.base_url.trim_end_matches('/') == def.base_url.trim_end_matches('/')
+                        && p.api_backend == def.protocol.as_str()
+                })
+                .cloned()
+        {
+            self.select_saved_provider(provider);
+            self.start_fetch_models();
+        } else if preset.is_none() && !self.saved_providers.is_empty() {
+            self.open_saved_providers();
+        }
+    }
+
+    fn reload_providers(&mut self) -> bool {
+        match provider_config::list_saved_providers() {
+            Ok(providers) => {
+                self.saved_providers = providers;
+                true
+            }
+            Err(e) => {
+                self.error = format!("Could not read providers: {e}");
+                false
+            }
+        }
+    }
+
+    fn provider_label(provider: &SavedProvider) -> String {
+        let label = PRESET_DEFS
+            .iter()
+            .find(|d| {
+                d.base_url.trim_end_matches('/') == provider.base_url.trim_end_matches('/')
+                    && d.protocol.as_str() == provider.api_backend
+            })
+            .map(|d| d.label)
+            .unwrap_or("Custom provider");
+        format!(
+            "{label} · {} · {} models",
+            provider.base_url,
+            provider.models.len()
+        )
+    }
+
+    fn open_saved_providers(&mut self) {
+        if !self.reload_providers() {
+            return;
+        }
+        self.fetch_rx = None;
+        self.is_fetching = false;
+        self.catalog_picker = false;
+        self.error.clear();
+        self.library_picker = LibraryPicker::Providers;
+        let mut models: Vec<_> = self
+            .saved_providers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}  {}", i + 1, Self::provider_label(p)))
+            .collect();
+        models.push("+ Configure a new provider".into());
+        self.mode = ConnectWizardMode::PickingModel {
+            models,
+            selected: 0,
+            filter: String::new(),
+        };
+    }
+
+    fn select_saved_provider(&mut self, provider: SavedProvider) {
+        let protocol = provider
+            .api_backend
+            .parse()
+            .unwrap_or(ProtocolBackend::ChatCompletions);
+        let idx = PRESET_DEFS
+            .iter()
+            .position(|d| {
+                d.base_url.trim_end_matches('/') == provider.base_url.trim_end_matches('/')
+                    && d.protocol == protocol
+            })
+            .unwrap_or(PRESET_DEFS.len() - 1);
+        self.set_preset(idx);
+        self.active_provider = Some(provider.id);
+        self.base_url = provider.base_url;
+        self.protocol = protocol;
+        self.api_key = provider.api_key;
+        self.cursor_url = self.base_url.len();
+        self.cursor_key = self.api_key.len();
+        self.show_advanced = false;
+        self.step = WizardStep::Model;
+        self.focused = Field::ModelId;
+        self.mode = ConnectWizardMode::Form;
+        self.library_picker = LibraryPicker::None;
+        self.library_status = format!(
+            "Provider saved · {} enabled · changes apply after restart",
+            provider.models.len()
+        );
+    }
+
+    fn active_models(&self) -> &[String] {
+        self.saved_providers
+            .iter()
+            .find(|p| Some(&p.id) == self.active_provider.as_ref())
+            .map(|p| p.models.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn open_remove_models(&mut self) {
+        if self.active_provider.is_none() {
+            return;
+        }
+        if !self.reload_providers() {
+            return;
+        }
+        let models = self.active_models().to_vec();
+        if models.is_empty() {
+            self.library_status = "No enabled models to remove".into();
+            self.library_picker = LibraryPicker::None;
+            self.mode = ConnectWizardMode::Form;
+            return;
+        }
+        self.fetch_rx = None;
+        self.is_fetching = false;
+        self.catalog_picker = false;
+        self.library_picker = LibraryPicker::Remove;
+        self.mode = ConnectWizardMode::PickingModel {
+            models,
+            selected: 0,
+            filter: String::new(),
+        };
+    }
+
+    fn save_connection(&mut self) {
+        let url = self.base_url.trim().to_owned();
+        let mut key = self.api_key.trim().to_owned();
+        if !valid_provider_url(&url) {
+            self.error = "Enter a valid provider Base URL.".into();
+            self.focused = Field::Url;
+            self.show_advanced = true;
+            self.step = WizardStep::Provider;
+            return;
+        }
+        if key.is_empty() {
+            if is_loopback_url(&url) {
+                key = "local".into();
+            } else {
+                self.error = "Paste the API key for this provider.".into();
+                return;
+            }
+        }
+        let protocol = self.protocol.as_str().to_owned();
+        self.start_library_write(async move {
+            provider_config::save_provider(url, protocol, key)
+                .await
+                .map(LibraryMutation::Provider)
+        });
+    }
+
+    fn add_library_model(&mut self, value: String) {
+        let Some(provider) = self.active_provider.clone() else {
+            return;
+        };
+        let value = value.trim().to_owned();
+        if value.is_empty() {
+            self.start_fetch_models();
+            return;
+        }
+        if self.active_models().contains(&value) {
+            self.library_status = "Model already enabled".into();
+            return;
+        }
+        let name = if self.model_name.trim().is_empty() {
+            format!("{} · {value}", self.provider_name)
+        } else {
+            self.model_name.trim().to_owned()
+        };
+        let think = self.inject_think_tags;
+        self.start_library_write(async move {
+            provider_config::add_provider_model(provider, value, name, think)
+                .await
+                .map(|()| LibraryMutation::Models)
+        });
+    }
+
+    fn remove_library_model(&mut self, value: String) {
+        let Some(provider) = self.active_provider.clone() else {
+            return;
+        };
+        self.start_library_write(async move {
+            provider_config::remove_provider_model(provider, value)
+                .await
+                .map(|()| LibraryMutation::Models)
+        });
+    }
+
+    fn start_library_write(
+        &mut self,
+        task: impl std::future::Future<Output = anyhow::Result<LibraryMutation>> + Send + 'static,
+    ) {
+        if self.save_rx.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.error = "Provider management is unavailable".into();
+            return;
+        };
+        self.error.clear();
+        self.library_status = "Saving configuration…".into();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.save_rx = Some(rx);
+        handle.spawn(async move {
+            let _ = tx.send(task.await.map_err(|e| e.to_string()));
+        });
+    }
+
+    fn poll_library_write(&mut self) {
+        let Some(rx) = self.save_rx.as_mut() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+            Err(_) => Err("Configuration write interrupted".into()),
+        };
+        self.save_rx = None;
+        match result {
+            Ok(mutation) => {
+                if !self.reload_providers() {
+                    return;
+                }
+                match mutation {
+                    LibraryMutation::Provider(id) => {
+                        if let Some(provider) =
+                            self.saved_providers.iter().find(|p| p.id == id).cloned()
+                        {
+                            self.select_saved_provider(provider);
+                            self.start_fetch_models();
+                        }
+                    }
+                    LibraryMutation::Models => {
+                        self.model_id.clear();
+                        self.cursor_model = 0;
+                        self.model_name.clear();
+                        self.cursor_model_name = 0;
+                        self.library_status = format!(
+                            "{} enabled · saved · changes apply after restart",
+                            self.active_models().len()
+                        );
+                        if self.library_picker == LibraryPicker::Remove {
+                            self.open_remove_models();
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.error = format!("Could not save configuration: {error}");
+            }
+        }
+    }
+
+    fn submit_library(&mut self) {
+        if self.active_provider.is_some() {
+            self.add_library_model(self.model_id.clone());
+        } else {
+            self.save_connection();
+        }
+    }
+
     pub fn load_catalog(&mut self) {
         if !self.catalog.is_empty() || self.catalog_rx.is_some() {
             return;
@@ -552,6 +864,7 @@ impl ConnectWizardState {
     }
 
     fn open_catalog(&mut self) {
+        self.library_picker = LibraryPicker::None;
         if self.catalog.is_empty() {
             self.catalog_requested = true;
             self.load_catalog();
@@ -582,6 +895,34 @@ impl ConnectWizardState {
     }
 
     fn choose_picker_value(&mut self, value: String) {
+        if self.library_picker == LibraryPicker::Providers {
+            self.library_picker = LibraryPicker::None;
+            if value.starts_with('+') {
+                self.set_preset(0);
+                self.api_key.clear();
+                self.cursor_key = 0;
+                self.mode = ConnectWizardMode::Form;
+            } else if let Some(provider) = value
+                .split_whitespace()
+                .next()
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| self.saved_providers.get(i))
+                .cloned()
+            {
+                self.select_saved_provider(provider);
+                self.start_fetch_models();
+            }
+            return;
+        }
+        if self.library_picker == LibraryPicker::Remove {
+            self.remove_library_model(value);
+            return;
+        }
+        if self.library_enabled && self.active_provider.is_some() && !self.catalog_picker {
+            self.add_library_model(value);
+            return;
+        }
         if self.catalog_picker {
             if let Some(provider) = self
                 .catalog
@@ -626,6 +967,13 @@ impl ConnectWizardState {
     }
 
     pub fn set_preset(&mut self, idx: usize) {
+        // Never carry credentials from a saved connection into a new provider.
+        if self.active_provider.take().is_some() {
+            self.api_key.clear();
+            self.cursor_key = 0;
+            self.model_id.clear();
+            self.cursor_model = 0;
+        }
         let idx = idx.min(PRESET_DEFS.len() - 1);
         if self.preset_idx != idx || self.base_url != PRESET_DEFS[idx].base_url {
             self.api_key.clear();
@@ -637,6 +985,7 @@ impl ConnectWizardState {
             self.fetch_rx = None;
             self.is_fetching = false;
         }
+        self.library_status.clear();
         self.preset_idx = idx;
         let def = PRESET_DEFS[idx];
         self.provider_name = def.label.to_string();
@@ -658,6 +1007,27 @@ impl ConnectWizardState {
     /// Fields the Tab key walks, in order. Advanced rows only appear once
     /// they are expanded, so the common path stays three fields long.
     pub fn tab_order(&self) -> Vec<Field> {
+        if self.library_enabled {
+            if self.active_provider.is_some() {
+                let mut order = vec![Field::ModelId, Field::FetchModels];
+                if self.show_advanced {
+                    order.extend([Field::ModelName, Field::InjectThinkTags]);
+                }
+                order.push(Field::Submit);
+                return order;
+            }
+            let mut order = vec![Field::Preset];
+            if self.show_advanced {
+                order.extend([
+                    Field::Url,
+                    Field::Protocol,
+                    Field::ProviderName,
+                    Field::InjectThinkTags,
+                ]);
+            }
+            order.extend([Field::ApiKey, Field::Submit]);
+            return order;
+        }
         let mut order = vec![Field::Preset];
         if self.show_advanced {
             order.push(Field::Url);
@@ -687,7 +1057,11 @@ impl ConnectWizardState {
                     | Field::InjectThinkTags
             )
         {
-            self.focused = Field::Preset;
+            self.focused = if self.active_provider.is_some() {
+                Field::ModelId
+            } else {
+                Field::Preset
+            };
         }
         self.error.clear();
     }
@@ -702,7 +1076,7 @@ impl ConnectWizardState {
         // Leaving a filled API-key field is the natural "I'm ready for the
         // model list" moment: kick off discovery so Tab lands on a picker
         // instead of an empty text box.
-        if was_api_key && self.should_auto_discover() {
+        if !self.library_enabled && was_api_key && self.should_auto_discover() {
             self.start_fetch_models();
         }
     }
@@ -943,6 +1317,7 @@ impl ConnectWizardState {
 
     /// Check if background model fetch returned a result.
     pub fn poll_fetch_rx(&mut self) -> bool {
+        self.poll_library_write();
         self.poll_catalog();
         if let Some(ref mut rx) = self.fetch_rx
             && let Ok(res) = rx.try_recv()
@@ -991,6 +1366,11 @@ impl ConnectWizardState {
 
     /// Trigger asynchronous upstream model fetch.
     pub fn start_fetch_models(&mut self) {
+        if self.library_enabled && self.active_provider.is_none() {
+            self.error = "Save the provider before discovering models".into();
+            return;
+        }
+        self.library_picker = LibraryPicker::None;
         self.catalog_picker = false;
         if self.base_url.trim().is_empty() {
             self.error = "Please provide Base URL first to fetch models.".to_string();
@@ -1115,6 +1495,32 @@ async fn fetch_upstream_models_async(
 /// Handle keyboard events for connect wizard.
 pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> WizardOutcome {
     state.poll_fetch_rx();
+    if state.save_rx.is_some() {
+        return WizardOutcome::Changed;
+    }
+    if state.library_enabled && key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('p') => {
+                state.open_saved_providers();
+                return WizardOutcome::Changed;
+            }
+            KeyCode::Char('r')
+                if state.active_provider.is_some()
+                    && state.library_picker != LibraryPicker::Providers =>
+            {
+                state.open_remove_models();
+                return WizardOutcome::Changed;
+            }
+            KeyCode::Char('d')
+                if state.active_provider.is_some()
+                    && state.library_picker != LibraryPicker::Providers =>
+            {
+                state.start_fetch_models();
+                return WizardOutcome::Changed;
+            }
+            _ => {}
+        }
+    }
     if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
         state.open_catalog();
         return WizardOutcome::Changed;
@@ -1180,6 +1586,11 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
             KeyCode::Esc => {
                 state.mode = ConnectWizardMode::Form;
                 state.catalog_picker = false;
+                if state.library_picker == LibraryPicker::Providers {
+                    state.library_picker = LibraryPicker::None;
+                    return WizardOutcome::Closed;
+                }
+                state.library_picker = LibraryPicker::None;
                 return WizardOutcome::Changed;
             }
             KeyCode::Up => {
@@ -1208,6 +1619,26 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 filter.push(c);
                 *selected = 0;
+                return WizardOutcome::Changed;
+            }
+            KeyCode::Delete
+                if state.library_enabled
+                    && state.active_provider.is_some()
+                    && state.library_picker == LibraryPicker::None
+                    && !state.catalog_picker =>
+            {
+                let picked = models
+                    .iter()
+                    .filter(|m| {
+                        filter.is_empty() || m.to_lowercase().contains(&filter.to_lowercase())
+                    })
+                    .nth(*selected)
+                    .cloned();
+                if let Some(picked) = picked
+                    && state.active_models().contains(&picked)
+                {
+                    state.remove_library_model(picked);
+                }
                 return WizardOutcome::Changed;
             }
             KeyCode::Enter => {
@@ -1242,6 +1673,10 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
     if (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
         || (key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
     {
+        if state.library_enabled {
+            state.submit_library();
+            return WizardOutcome::Changed;
+        }
         if let Some(result) = state.validate_and_build() {
             return WizardOutcome::Submitted(result);
         }
@@ -1250,6 +1685,10 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
 
     match key.code {
         KeyCode::Esc => {
+            if state.library_enabled && state.active_provider.is_some() {
+                state.open_saved_providers();
+                return WizardOutcome::Changed;
+            }
             // Esc backs out one step before it closes the whole form.
             if state.step != WizardStep::Provider {
                 state.retreat_step();
@@ -1433,6 +1872,14 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
                     state.advance_step();
                     WizardOutcome::Changed
                 }
+                Field::ApiKey if state.library_enabled => {
+                    state.save_connection();
+                    WizardOutcome::Changed
+                }
+                Field::Submit | Field::ModelId | Field::ModelName if state.library_enabled => {
+                    state.submit_library();
+                    WizardOutcome::Changed
+                }
                 Field::ApiKey => {
                     let url = state.base_url.trim();
                     let loopback = is_loopback_url(url);
@@ -1471,6 +1918,9 @@ pub fn handle_wizard_key(state: &mut ConnectWizardState, key: &KeyEvent) -> Wiza
                     }
                 }
                 _ => {
+                    if state.library_enabled {
+                        return WizardOutcome::Changed;
+                    }
                     // Enter in text field validates and submits if all valid
                     if let Some(result) = state.validate_and_build() {
                         WizardOutcome::Submitted(result)
@@ -1514,6 +1964,9 @@ pub fn handle_wizard_mouse(
 ) -> WizardOutcome {
     state.poll_fetch_rx();
 
+    if state.save_rx.is_some() {
+        return WizardOutcome::Changed;
+    }
     // Check modal chrome mouse outcome (close button, tab click)
     let outcome = mw::handle_modal_mouse(&mut state.window, kind, col, row);
     if outcome == mw::ModalWindowOutcome::CloseRequested {
@@ -1571,7 +2024,19 @@ pub fn handle_wizard_mouse(
                             state.start_fetch_models();
                             return WizardOutcome::Changed;
                         }
+                        ConnectHitTarget::OpenSavedProviders => {
+                            state.open_saved_providers();
+                            return WizardOutcome::Changed;
+                        }
+                        ConnectHitTarget::RemoveModels => {
+                            state.open_remove_models();
+                            return WizardOutcome::Changed;
+                        }
                         ConnectHitTarget::SubmitBtn => {
+                            if state.library_enabled {
+                                state.submit_library();
+                                return WizardOutcome::Changed;
+                            }
                             if let Some(res) = state.validate_and_build() {
                                 return WizardOutcome::Submitted(res);
                             }
@@ -1650,12 +2115,20 @@ pub fn render_wizard(
             id: 0,
         },
         Shortcut {
-            label: "Ctrl+D directory",
+            label: if state.active_provider.is_some() {
+                "Ctrl+D refresh"
+            } else {
+                "Ctrl+D directory"
+            },
             clickable: false,
             id: 0,
         },
         Shortcut {
-            label: "Ctrl+S connect",
+            label: if state.library_enabled {
+                "Ctrl+S save"
+            } else {
+                "Ctrl+S connect"
+            },
             clickable: true,
             id: 1,
         },
@@ -1667,7 +2140,7 @@ pub fn render_wizard(
     ];
 
     let modal_config = ModalWindowConfig {
-        title: "Astra · Model provider",
+        title: "Astra · Providers & models",
         tabs: None,
         shortcuts: &shortcuts,
         sizing: ModalSizing {
@@ -1740,12 +2213,24 @@ fn render_connect_form(
     if cur_y < max_y {
         let header = Line::from(vec![
             Span::styled(
-                format!("Step {} of 3", state.step.number()),
+                if state.library_enabled {
+                    if state.active_provider.is_some() {
+                        "Models".to_owned()
+                    } else {
+                        "Provider setup".to_owned()
+                    }
+                } else {
+                    format!("Step {} of 3", state.step.number())
+                },
                 Style::default().fg(theme.gray),
             ),
             Span::styled("  ", Style::default()),
             Span::styled(
-                state.step.title(),
+                if state.library_enabled && state.active_provider.is_some() {
+                    "Manage enabled models"
+                } else {
+                    state.step.title()
+                },
                 Style::default()
                     .fg(theme.fuzzy_accent)
                     .add_modifier(Modifier::BOLD),
@@ -1759,7 +2244,13 @@ fn render_connect_form(
             area.x,
             cur_y,
             &Line::from(Span::styled(
-                state.step.hint(),
+                if state.library_enabled && state.active_provider.is_some() {
+                    "Enter adds a model · Ctrl+R remove · Ctrl+P providers"
+                } else if state.library_enabled && state.step == WizardStep::ApiKey {
+                    "Save the provider first; add models afterwards."
+                } else {
+                    state.step.hint()
+                },
                 Style::default().fg(theme.gray),
             )),
             area.width,
@@ -1784,6 +2275,51 @@ fn render_connect_form(
                 height: 1,
             },
             target: ConnectHitTarget::OpenCatalog,
+        });
+        cur_y += 1;
+    }
+    if state.library_enabled && cur_y < max_y {
+        let line = format!(
+            "[ Ctrl+P Saved providers ({}) ]",
+            state.saved_providers.len()
+        );
+        buf.set_line(
+            area.x,
+            cur_y,
+            &Line::from(Span::styled(line, Style::default().fg(theme.fuzzy_accent))),
+            area.width,
+        );
+        state.hit_areas.push(ConnectHitArea {
+            rect: Rect {
+                x: area.x,
+                y: cur_y,
+                width: area.width,
+                height: 1,
+            },
+            target: ConnectHitTarget::OpenSavedProviders,
+        });
+        cur_y += 1;
+    }
+    if state.active_provider.is_some() && cur_y < max_y {
+        let line = format!(
+            "{} · [ Ctrl+R Remove enabled models ({}) ]",
+            state.provider_name,
+            state.active_models().len()
+        );
+        buf.set_line(
+            area.x,
+            cur_y,
+            &Line::from(Span::styled(line, Style::default().fg(theme.fuzzy_accent))),
+            area.width,
+        );
+        state.hit_areas.push(ConnectHitArea {
+            rect: Rect {
+                x: area.x,
+                y: cur_y,
+                width: area.width,
+                height: 1,
+            },
+            target: ConnectHitTarget::RemoveModels,
         });
         cur_y += 1;
     }
@@ -1985,6 +2521,21 @@ fn render_connect_form(
         ));
     }
 
+    if state.library_enabled {
+        rows.retain(|(field, _, _, _)| {
+            if state.active_provider.is_some() {
+                matches!(
+                    field,
+                    Field::ModelId | Field::FetchModels | Field::ModelName | Field::InjectThinkTags
+                )
+            } else {
+                !matches!(
+                    field,
+                    Field::ModelId | Field::FetchModels | Field::ModelName
+                )
+            }
+        });
+    }
     for (field, label, raw_val, display_val) in rows {
         if cur_y >= max_y {
             break;
@@ -2126,7 +2677,13 @@ fn render_connect_form(
 
     // Advanced disclosure (clickable, or Ctrl+E from anywhere).
     if cur_y < max_y {
-        let text = if state.show_advanced {
+        let text = if state.active_provider.is_some() {
+            if state.show_advanced {
+                "▾ Advanced (Ctrl+E): display name, think tags"
+            } else {
+                "▸ Advanced (Ctrl+E): display name, think tags"
+            }
+        } else if state.show_advanced {
             "\u{25be} Advanced (Ctrl+E to hide): endpoint, protocol, names, think tags"
         } else {
             "\u{25b8} Advanced (Ctrl+E): endpoint, protocol, names, think tags"
@@ -2164,7 +2721,17 @@ fn render_connect_form(
         ]);
         buf.set_line(area.x + 2, cur_y, &err_line, area.width.saturating_sub(4));
         cur_y += 1;
-    } else if let Some(ref st) = state.fetch_status
+    } else if let Some(st) = state
+        .fetch_status
+        .as_ref()
+        .filter(|_| state.is_fetching)
+        .or_else(|| {
+            if state.library_enabled && !state.library_status.is_empty() {
+                Some(&state.library_status)
+            } else {
+                state.fetch_status.as_ref()
+            }
+        })
         && cur_y < max_y
     {
         let status_line = Line::from(vec![
@@ -2197,7 +2764,15 @@ fn render_connect_form(
                 .add_modifier(Modifier::BOLD)
         };
 
-        let btn_text = "  [ Connect & Save Model ]  ";
+        let btn_text = if state.library_enabled {
+            if state.active_provider.is_some() {
+                "  [ Add Model ]  "
+            } else {
+                "  [ Save Provider ]  "
+            }
+        } else {
+            "  [ Connect & Save Model ]  "
+        };
         let btn_x = area.x + 4;
         let btn_w = btn_text.len() as u16;
 
@@ -2371,7 +2946,21 @@ fn render_model_picker(
     let max_y = area.y + area.height;
 
     let header = Line::from(vec![Span::styled(
-        if state.catalog_picker {
+        if state.library_picker == LibraryPicker::Providers {
+            "Saved providers · Enter to manage · + configure new"
+        } else if state.library_picker == LibraryPicker::Remove {
+            "Enabled models · Enter to remove · Esc back"
+        } else if state.active_provider.is_some() {
+            if state
+                .fetch_status
+                .as_deref()
+                .is_some_and(|s| s.contains("models.dev"))
+            {
+                "models.dev (not verified) · Enter add · Esc manual ID · Ctrl+R remove"
+            } else {
+                "Available models · Enter add · Del remove · Esc manual ID"
+            }
+        } else if state.catalog_picker {
             "◆ models.dev providers · Type to search · Enter to select"
         } else if state
             .fetch_status
@@ -2388,12 +2977,29 @@ fn render_model_picker(
     )]);
     buf.set_line(area.x, cur_y, &header, area.width);
     cur_y += 1;
+    if state.library_enabled
+        && cur_y < max_y
+        && (!state.library_status.is_empty() || !state.error.is_empty())
+    {
+        let msg = if state.error.is_empty() {
+            &state.library_status
+        } else {
+            &state.error
+        };
+        buf.set_line(
+            area.x,
+            cur_y,
+            &Line::from(Span::styled(msg, Style::default().fg(theme.gray))),
+            area.width,
+        );
+        cur_y += 1;
+    }
 
     let filter_line = Line::from(vec![
         Span::styled(" Filter: ", Style::default().fg(theme.gray_dim)),
         Span::styled(
             if filter.is_empty() {
-                if state.catalog_picker {
+                if state.catalog_picker || state.library_picker == LibraryPicker::Providers {
                     "(all providers)"
                 } else {
                     "(all models)"
@@ -2461,7 +3067,15 @@ fn render_model_picker(
             }
         }
 
-        let pfx = if is_sel { " ▶ " } else { "   " };
+        let enabled =
+            state.library_picker == LibraryPicker::None && state.active_models().contains(model_id);
+        let pfx = if enabled {
+            if is_sel { " ▶ ✓ " } else { "   ✓ " }
+        } else if is_sel {
+            " ▶ "
+        } else {
+            "   "
+        };
         let spans = vec![
             Span::styled(
                 pfx,
@@ -2499,8 +3113,28 @@ mod tests {
     fn k(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
-    fn kc(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+
+    #[test]
+    fn saved_provider_opens_model_management_without_key_reentry() {
+        let mut state = ConnectWizardState {
+            library_enabled: true,
+            ..ConnectWizardState::default()
+        };
+        state.select_saved_provider(SavedProvider {
+            id: "test-openrouter".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_backend: "chat_completions".into(),
+            api_key: "test-key".into(),
+            models: vec!["vendor/example".into()],
+        });
+        assert_eq!(state.step, WizardStep::Model);
+        assert_eq!(state.focused, Field::ModelId);
+        assert_eq!(state.api_key, "test-key");
+        assert!(!state.tab_order().contains(&Field::ApiKey));
+        assert!(!state.tab_order().contains(&Field::Url));
+        state.set_preset(0);
+        assert!(state.active_provider.is_none());
+        assert!(state.api_key.is_empty());
     }
 
     #[test]

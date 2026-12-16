@@ -9,6 +9,7 @@ mod mcp;
 mod mcp_reenable;
 mod permissions;
 mod persist;
+mod provider_library;
 mod resolve;
 mod settings_writes;
 mod tips;
@@ -27,6 +28,7 @@ pub use mcp::*;
 pub(crate) use mcp_reenable::{McpDefinitionIndex, needs_definition_scan};
 pub use permissions::*;
 pub use persist::*;
+pub use provider_library::*;
 // These types live in `xai-grok-config-types`; the re-export keeps `crate::util::config::{RemoteSettings, GoalRoleModel}` working
 pub use resolve::*;
 pub use settings_writes::*;

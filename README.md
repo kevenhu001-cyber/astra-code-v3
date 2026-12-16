@@ -122,11 +122,13 @@ cargo check -p xai-grok-pager-bin            # fast validation
 
 The binary artifact is named `astra`. Run it to start the provider setup
 TUI on first launch — **no Astra account or browser login is required**.
-Choose a provider, paste its API key, and select a model. The public
+Choose a provider, save its API key, then add one or more models. Reopen a
+saved provider to manage its model list without entering the key again. The public
 [models.dev](https://models.dev/) directory (Ctrl+D) fills compatible
 provider endpoints and models; custom URLs and manually entered model IDs
 also work offline. Run `astra configure` at any time, or `/connect` in an
-existing session (restart after saving). See the
+existing session (restart after saving). Ctrl+P opens saved providers; Ctrl+R
+removes enabled models without deleting the provider. See the
 [provider configuration guide](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
 
 ## Documentation
@@ -182,3 +184,4 @@ Third-party and vendored code remains under its original licenses. See:
   — crate-local notice for the codex and opencode ports (license texts +
   Apache §4(b) change notice)
 - [`third_party/NOTICE`](third_party/NOTICE) — vendored Mermaid-stack index
+

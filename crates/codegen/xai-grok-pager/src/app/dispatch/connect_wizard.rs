@@ -46,6 +46,7 @@ pub(super) fn dispatch_open_connect_wizard(app: &mut AppView, preset: Option<&st
     // Replace any existing connect wizard. A preset-only `/connect` command
     // opens the same form with that provider preselected.
     let mut state = ConnectWizardState::default();
+    let requested_preset = preset;
     let preset = preset.unwrap_or("openai");
     if let Some(idx) = crate::views::connect_wizard::PRESET_DEFS
         .iter()
@@ -53,6 +54,7 @@ pub(super) fn dispatch_open_connect_wizard(app: &mut AppView, preset: Option<&st
     {
         state.set_preset(idx);
     }
+    state.enable_provider_library(requested_preset);
     state.load_catalog();
     agent.active_modal = Some(ActiveModal::ConnectWizard {
         state: Box::new(state),

@@ -3,37 +3,48 @@
 Astra does not require a user account. Install the CLI, enter `astra` in a
 terminal, and follow the guided provider setup.
 
-1. **Provider** — select a built-in preset or press Ctrl+D to browse the
-   public models.dev directory. Ctrl+E opens the advanced fields, including
-   Base URL and API protocol (Chat Completions, Responses, or Messages).
-2. **API key** — paste your provider's key; the value is masked by default.
-   For a local loopback server, you may leave the key blank.
-3. **Model** — discover models from the provider or enter a model ID
-   manually. If live discovery is unsupported, the public directory can
-   supply an unverified list. Press Ctrl+S to save and start Astra.
+1. **Configure a provider** — choose a preset or press Ctrl+D for models.dev.
+   Ctrl+E opens advanced settings for the endpoint and protocol. Paste your
+   key (masked by default) and press Enter or Ctrl+S to save the connection.
+   Local loopback endpoints may leave the key blank.
+2. **Add models** — Astra opens the provider's available model list. Search
+   and press Enter on any model to add it; enabled models have a check mark.
+   Add multiple models without re-entering the API key. If discovery is
+   unavailable, press Esc and type a model ID manually.
+3. **Manage models later** — run `astra configure`, `/connect`, or open **Providers & models** in Settings. Choose a
+   saved provider (Ctrl+P) and add more models. Press Ctrl+R to see and
+   remove enabled models. Removing even the last model keeps the provider
+   connection intact. Press Esc to return to saved providers and Esc again
+   to leave the manager. Restart Astra after changing models in a session.
 
-The models.dev request contains no credentials. Astra sends API keys only
-to the chosen model provider, not to the model directory. Built-in presets
-and manually entered endpoints are available if the directory cannot load.
+The public models.dev directory never receives API keys; live discovery uses
+the configured provider endpoint. Directory fallback is explicitly unverified.
+The first enabled model becomes the default, and removing the default selects
+another configured model if available.
 
-Run `astra configure` to reopen the standalone terminal form. During a
-session, `/connect` opens the same form; restart Astra after saving.
-The chosen provider is saved atomically in `~/.astra/config.toml` with
-restricted file permissions. The model is selected by default.
+Providers and models are stored separately in `~/.astra/config.toml` with
+restricted file permissions. Models share credentials via `model_provider`,
+so adding or removing models does not overwrite other connections. The old
+single-model wizard configuration is migrated without changing its alias.
+Advanced manually configured authentication helpers remain supported through
+the configuration file.
 
 For non-interactive usage, configure the provider once interactively or
 set model credentials directly:
 
 ```toml
-[models]
-default = "my-provider"
-
-[model.my-provider]
-name = "My Model"
-model = "provider-model-id"
+[model_providers.my-provider]
 base_url = "https://your-provider.example/v1"
 api_backend = "chat_completions"
 env_key = "MY_PROVIDER_API_KEY"
+
+[models]
+default = "my-model"
+
+[model.my-model]
+name = "My Model"
+model = "provider-model-id"
+model_provider = "my-provider"
 ```
 
 Set the referenced environment variable before launching Astra.
@@ -43,3 +54,4 @@ administrator requirement that disables API keys cannot be overridden
 through this wizard.
 
 For more advanced settings, see [Custom models](11-custom-models.md).
+

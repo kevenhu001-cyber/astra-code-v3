@@ -12,9 +12,8 @@
 //! BYOK model IDs are discovered
 //! from the provider, or entered explicitly; no model names are suggested locally.
 //!
-//! The command writes the `[model.astra-custom]` block via the shell's config
-//! persist path and pins it as `[models].default`. A restart is required for
-//! the new endpoint to take effect.
+//! Providers and enabled models are persisted separately. A restart is
+//! required for model changes to take effect.
 
 use crate::app::actions::Action;
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
@@ -50,7 +49,7 @@ impl SlashCommand for ConnectCommand {
     }
 
     fn description(&self) -> &str {
-        "Connect a model provider (guided: pick a provider, key, and model)"
+        "Manage saved providers and enabled models"
     }
 
     fn usage(&self) -> &str {

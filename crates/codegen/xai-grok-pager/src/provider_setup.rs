@@ -73,6 +73,7 @@ pub async fn run() -> Result<bool> {
     terminal.hide_cursor()?;
 
     let mut state = ConnectWizardState::default();
+    state.enable_provider_library(None);
     state.load_catalog();
     let theme = Theme::default();
     loop {
@@ -106,7 +107,11 @@ pub async fn run() -> Result<bool> {
             _ => WizardOutcome::Unhandled,
         };
         match outcome {
-            WizardOutcome::Closed => return Ok(false),
+            WizardOutcome::Closed => {
+                let config = xai_grok_shell::config::load_agent_config_disk_only()
+                    .map_err(anyhow::Error::msg)?;
+                return Ok(xai_grok_shell::cli_models::provider_configured(&config));
+            }
             WizardOutcome::Submitted(result) => {
                 match xai_grok_shell::util::config::set_custom_model_config(
                     result.model_id,
