@@ -158,7 +158,10 @@ pub fn atomic_write_string(path: &std::path::Path, content: &str) -> std::io::Re
 /// Atomically write plaintext secret material with owner-only file permissions.
 /// On Unix the temporary file is created as `0o600`; on Windows its ACL is
 /// restricted to the current user before it is renamed into place.
-fn atomic_write_secure_string(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+pub(super) fn atomic_write_secure_string(
+    path: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
     atomic_write_string_inner(path, content, true)
 }
 

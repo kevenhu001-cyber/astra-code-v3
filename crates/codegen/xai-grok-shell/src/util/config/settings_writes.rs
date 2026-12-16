@@ -596,17 +596,14 @@ pub async fn set_custom_model_config(
     api_backend: String,
     injects_think_tags: bool,
 ) -> Result<()> {
-    super::persist::set_custom_model_fields(&[
-        ("api_backend", &api_backend),
-        ("base_url", &base_url),
-        ("model", &model_id),
-        ("name", &display_name),
-        ("api_key", &api_key),
-        (
-            "injects_think_tags_in_content",
-            if injects_think_tags { "true" } else { "false" },
-        ),
-    ])
+    super::provider_library::connect_provider_model(
+        base_url,
+        api_backend,
+        api_key,
+        model_id,
+        display_name,
+        injects_think_tags,
+    )
     .await
 }
 

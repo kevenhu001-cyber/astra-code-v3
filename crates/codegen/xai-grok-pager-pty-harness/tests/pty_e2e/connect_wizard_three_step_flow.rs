@@ -4,8 +4,7 @@
 // `/connect`, waits for the modal, cycles the preset Down to `custom` (which
 // expands the advanced rows), then Tabs Preset -> Base URL -> Protocol ->
 // API key -> Model ID, submits, and asserts the connect persisted the new
-// `[model.astra-custom]` block under `~/.astra/config.toml` and pinned it as
-// `[models].default`.
+// provider and independently enabled models under `~/.astra/config.toml`.
 //
 // Skipped by default (`#[ignore]`) like the other `pty_e2e` cases — it
 // needs a built pager binary and a `models.json` writeable HOME. Run with
@@ -17,7 +16,7 @@ use std::time::Duration;
 /// Title of the wizard (see `views::connect_wizard::render_wizard`).
 /// Rendered in the modal border; only the wizard ever writes that exact
 /// phrase, so it's a stable "modal is open" gate.
-const WIZARD_TITLE_SENTINEL: &str = "Astra · Model provider";
+const WIZARD_TITLE_SENTINEL: &str = "Astra · Providers & models";
 
 /// Total time budget for the three-step flow + persistence. The wizard
 /// itself is snappy (no network), but the persistence side runs through
@@ -67,32 +66,22 @@ async fn connect_wizard_three_step_flow_persists_config() {
         .wait_for_text("<Required for custom providers>", WIZARD_TIMEOUT)
         .expect("custom preset selected, URL field empty");
 
-    // Tab order with advanced expanded: Preset -> Base URL -> Protocol ->
-    // API key. One Tab lands focus on Base URL.
-    harness.inject_keys(b"\t").expect("focus next field");
-
-    // Type the URL. Paced again so each character lands as its own key
-    // event (the wizard only re-renders on Changed outcomes; a coalesced
-    // paste still works but paced is friendlier to the assertion timing).
+    // Enter the custom URL and save the provider independently. Ctrl+S
+    // persists the connection even before a model has been selected.
+    harness.inject_keys(b"\t").expect("focus URL");
     let url = "http://127.0.0.1:1/v1";
     inject_keys_paced(&mut harness, url.as_bytes());
-
-    // Tab -> Protocol, Tab -> API key.
-    harness.inject_keys(b"\t").expect("focus protocol");
-    harness.inject_keys(b"\t").expect("focus api key");
+    harness.inject_keys(b"\r").expect("continue to key");
     let api_key = "sk-wizard-test-0001";
     inject_keys_paced(&mut harness, api_key.as_bytes());
-
-    // Tab -> Model ID.
-    harness.inject_keys(b"\t").expect("focus model id");
+    harness.inject_keys(b"\r").expect("save provider");
+    harness
+        .wait_for_text("Manage enabled models", WIZARD_TIMEOUT)
+        .expect("provider saved before model selection");
+    // This endpoint cannot discover any models: manually add a model.
     let model_id = "wizard-test-model";
     inject_keys_paced(&mut harness, model_id.as_bytes());
-
-    // Submit.
-    harness.inject_keys(b"\x13").expect("save wizard");
-
-    // The wizard closes; the modal chrome with the title is gone.
-    wait_for_labels_absent(&mut harness, &[WIZARD_TITLE_SENTINEL], WIZARD_TIMEOUT);
+    harness.inject_keys(b"\r").expect("add model");
 
     // Poll until the atomic provider configuration has been persisted.
     let config_path = content.home().join(".astra").join("config.toml");
@@ -104,7 +93,7 @@ async fn connect_wizard_three_step_flow_persists_config() {
             if c.contains(url)
                 && c.contains(model_id)
                 && c.contains(api_key)
-                && c.contains("astra-custom")
+                && c.contains("model_provider")
             {
                 break c;
             }
@@ -137,10 +126,53 @@ async fn connect_wizard_three_step_flow_persists_config() {
     );
     // Sanity: the default model pointer moved to our new entry.
     assert!(
-        config.contains("astra-custom") || config.contains("default"),
+        config.contains("astra-model-") && config.contains("default"),
         "config.toml must pin the new model as default\nconfig: {config}",
     );
 
+    // Reopen the saved connection and add a second model without credentials.
+    harness.inject_keys(b"\x10").expect("saved providers");
+    harness
+        .wait_for_text("Saved providers", WIZARD_TIMEOUT)
+        .expect("saved providers listed");
+    harness.inject_keys(b"\r").expect("select saved provider");
+    harness
+        .wait_for_text("Manage enabled models", WIZARD_TIMEOUT)
+        .expect("models screen");
+    let second = "wizard-test-model-two";
+    inject_keys_paced(&mut harness, second.as_bytes());
+    harness.inject_keys(b"\r").expect("add second model");
+    let deadline = std::time::Instant::now() + WIZARD_TIMEOUT;
+    loop {
+        if std::fs::read_to_string(&config_path).is_ok_and(|c| c.contains(second)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second model was not saved"
+        );
+        harness.update(Duration::from_millis(200));
+    }
+    harness.inject_keys(b"\x12").expect("enabled models");
+    harness
+        .wait_for_text("Enabled models", WIZARD_TIMEOUT)
+        .expect("remove models screen");
+    harness.inject_keys(b"\r").expect("remove first model");
+    let deadline = std::time::Instant::now() + WIZARD_TIMEOUT;
+    loop {
+        if std::fs::read_to_string(&config_path).is_ok_and(|c| {
+            !c.contains(&format!("model = \"{model_id}\""))
+                && c.contains(second)
+                && c.contains(api_key)
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "model was not removed"
+        );
+        harness.update(Duration::from_millis(200));
+    }
     // Smoke: the pager did not panic on the new path.
     assert!(
         !harness.contains_text("panicked"),

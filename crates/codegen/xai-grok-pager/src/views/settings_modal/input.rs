@@ -627,6 +627,12 @@ fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyO
             }
         }
         KeyCode::Enter => {
+            if state
+                .focused_setting()
+                .is_some_and(|(key, _)| key == "custom_model_provider")
+            {
+                return SettingsKeyOutcome::Action(Action::OpenConnectWizard);
+            }
             // A group row opens its sub-sheet of child toggles
             if state.try_enter_picking_group() {
                 return SettingsKeyOutcome::Changed;
@@ -656,7 +662,10 @@ fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyO
             // preserved. Headers and unmapped rows are no-ops; `d` only acts on a focused setting row.
             match state.focused_setting() {
                 // Group rows have no scalar default to reset.
-                Some((_, meta)) if matches!(meta.kind, SettingKind::Group { .. }) => {
+                Some((key, meta))
+                    if key == "custom_model_provider"
+                        || matches!(meta.kind, SettingKind::Group { .. }) =>
+                {
                     SettingsKeyOutcome::Unchanged
                 }
                 // A locked row isn't the user's to change, by `d` any more than by Enter (which `try_enter_picking_enum` refuses)
@@ -894,6 +903,12 @@ pub fn handle_settings_mouse(
             }
 
             if on_value || was_selected_already {
+                if state
+                    .focused_setting()
+                    .is_some_and(|(key, _)| key == "custom_model_provider")
+                {
+                    return SettingsKeyOutcome::Action(Action::OpenConnectWizard);
+                }
                 if state.try_enter_picking_group() {
                     return SettingsKeyOutcome::Changed;
                 }

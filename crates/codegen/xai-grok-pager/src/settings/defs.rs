@@ -925,9 +925,8 @@ pub fn default_settings() -> Vec<SettingMeta> {
             key: "custom_model_provider",
             category: SettingCategory::Models,
             owner: SettingOwner::Shell,
-            label: "Custom model provider",
-            description: "Provider/protocol for the custom model. Sets the API backend \
-                          and endpoint on [model.astra-custom] in config.toml. Restart required.",
+            label: "Providers & models",
+            description: "Configure provider connections and independently add or remove enabled models. Restart after saving.",
             keywords: &[
                 "model",
                 "provider",

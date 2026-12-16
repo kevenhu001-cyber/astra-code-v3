@@ -829,6 +829,14 @@ pub(super) fn setting_row_visible(
     minimal: bool,
     voice_mode: bool,
 ) -> bool {
+    // The old singleton fields remain registered for config compatibility,
+    // but the provider-library modal is the only interactive configuration path.
+    if matches!(
+        meta.key,
+        "custom_model_id" | "custom_model_display_name" | "custom_model_api_key"
+    ) {
+        return false;
+    }
     if !voice_mode
         && matches!(
             meta.key,

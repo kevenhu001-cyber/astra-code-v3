@@ -616,7 +616,8 @@ pub(super) fn render_rows(
                 let is_expanded = expanded_snapshot.contains(key);
 
                 // Group rows carry no scalar value; render a chevron row that opens the sub-sheet (skips the value/edited machinery below)
-                if matches!(meta.kind, SettingKind::Group { .. }) {
+                if *key == "custom_model_provider" || matches!(meta.kind, SettingKind::Group { .. })
+                {
                     let is_hovered = hover_row_snapshot == Some(row_idx);
                     let value_rect = render_setting_group_row(
                         buf,
@@ -785,7 +786,8 @@ fn compute_filtered_row_heights(state: &SettingsModalState, area_width: u16) -> 
                     continue;
                 };
                 // Group rows carry no value; the height is the chevron row plus the expanded description (cap 8), agreeing with the forward render loop
-                if matches!(meta.kind, SettingKind::Group { .. }) {
+                if *key == "custom_model_provider" || matches!(meta.kind, SettingKind::Group { .. })
+                {
                     let mut h: u16 = 1;
                     if state.expanded_keys.contains(key) {
                         h = h.saturating_add(wrapped_description_height(meta, None, area_width, 8));
