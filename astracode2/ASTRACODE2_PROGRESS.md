@@ -177,3 +177,5 @@
 - PR #19 已开但只推到 `875ff755`；本地还有上述 4 个提交未进入 PR。恢复后应先根据用户/系统状态决定是否 push。
 - CI 状态：macOS Blood job 曾通过；Windows path 单测和 Linux wgpu 头文件路径问题已修复但尚未看到修复后全绿；最新 Linux 失败是 raw.githubusercontent 503 外部故障。原 Rust cargo audit heapless failure 与 Blood rewrite 无关。
 - Blueprint 已被用户接受并保存到 Devin settings（Blood/wgpu/Linux native build environment）。
+
+- CLI 兼容性小步补齐：`astracode completions bash|zsh|fish` 现在输出真实静态补全脚本，覆盖原版主要命令名；尚未做动态子命令/flag 级补全。
