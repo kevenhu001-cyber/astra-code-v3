@@ -165,3 +165,5 @@
 - 真实 CLI 集成验证：write_file hook 返回 `writes disabled by test hook`，目标文件未创建，audit 记录只有参数长度/hash。证据 `evidence/hooks/`。
 - 明确限制：项目 hooks 尚未自动信任执行；HTTP hooks、全生命周期事件、regex、updatedInput、hook UI 与插件系统未完成。
 - 回归：core 32/32，CLI/Desktop/TUI check 通过。
+
+- Web 能力第一阶段：新增权限/审计边界内的 `web_fetch` 工具，支持 http/https、响应大小与字符截断、status/content-type 元数据。真实 localhost HTTP 集成返回 `hello web fetch integration`，证据 `evidence/web-fetch/`。通用 web_search 仍未实现。
