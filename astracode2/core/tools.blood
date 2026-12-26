@@ -464,6 +464,11 @@ pub layer SubagentHostTools(config_root: str): ToolExecutor needs { std.sys.Fs, 
 
 pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client, core.ModelProvider, core.PermissionBroker } {
     fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
+        let pre_hook = run_hooks("PreToolUse", call, workspace, config_root)
+        if !pre_hook.allowed {
+            audit_tool_execution(config_root, call, workspace, "hook-denied")
+            fail tool_error(pre_hook.reason, call.name, true)
+        }
         let outcome: std.Result<str, ToolError> = try {
             if call.name == "mcp_list_servers" {
                 let config = load_config_at(config_root) catch { _ => default_config() }
@@ -498,7 +503,15 @@ pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs 
         match outcome {
             .Ok(text) => {
                 audit_tool_execution(config_root, call, workspace, "ok")
-                text
+                let post_hook = run_hooks("PostToolUse", call, workspace, config_root)
+                if post_hook.context.is_empty() {
+                    text
+                } else {
+                    let combined = text.clone()
+                    combined.push("\n[hook context]\n")
+                    combined.push(post_hook.context)
+                    combined
+                }
             },
             .Err(err) => {
                 audit_tool_execution(config_root, call, workspace, "error")

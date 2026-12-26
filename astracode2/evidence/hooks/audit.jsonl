@@ -1,0 +1,1 @@
+{"timestamp_ns":1798318603958643912,"event":"tool_execution","workspace":"/tmp/astra-hook-test","tool":"write_file","outcome":"hook-denied","arguments_bytes":55,"arguments_fnv1a64":"40aa01941d0696b3"}

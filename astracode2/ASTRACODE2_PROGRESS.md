@@ -155,3 +155,13 @@
 - 回归：core 30/30，CLI/Desktop/TUI check 全部通过。
 
 - 会话管理补强：CLI `sessions fork SESSION [NEW_ID]` 真实复制完整消息与 usage；`sessions rewind SESSION KEEP` 截断消息前自动创建 `*-backup-*` 会话。已用 `/tmp/astra-mcp-test` 真实 session 验证，证据 `evidence/session-management/`。限制：rewind 后 total_usage 仍保留历史累计，尚不能按消息精确重算。
+
+
+### 全局命令 Hooks 第一阶段（2026-12-27）
+
+- 实现 `$ASTRACODE_HOME/hooks/*.json` 中的 command hooks 发现与执行，兼容核心 `{hooks:{PreToolUse/PostToolUse:[{matcher,hooks:[...] }]}}` 结构。
+- PreToolUse 支持 exit 2 或 stdout JSON `{"decision":"block","reason":"..."}` 阻断工具；阻断写入隐私保护审计日志 `hook-denied`。
+- PostToolUse 支持 `additionalContext` 追加给模型可见结果。
+- 真实 CLI 集成验证：write_file hook 返回 `writes disabled by test hook`，目标文件未创建，audit 记录只有参数长度/hash。证据 `evidence/hooks/`。
+- 明确限制：项目 hooks 尚未自动信任执行；HTTP hooks、全生命周期事件、regex、updatedInput、hook UI 与插件系统未完成。
+- 回归：core 32/32，CLI/Desktop/TUI check 通过。
