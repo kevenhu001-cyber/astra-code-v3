@@ -349,7 +349,7 @@ fn parallel_tool_readonly(name: str) -> bool {
 /// patch, skill-loading and subagent calls remain serialized through their
 /// normal permission-aware paths because they can mutate state or block on UX.
 fn parallel_tools_tool(args: view std.json.Value, workspace: str, config_root: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock }
     fails { ToolError }
 {
     let list = args.get_view("calls")
@@ -387,6 +387,9 @@ fn parallel_tools_tool(args: view std.json.Value, workspace: str, config_root: s
             .Err(err) => ParallelToolPiece { name: call.name.clone(), output: err.message.clone(), is_error: true },
         }
     })
+    for i in 0..calls.len() {
+        audit_tool_execution(config_root, calls[i], workspace, if pieces[i].is_error { "error" } else { "ok" })
+    }
     let items = std.buf.new<std.json.Value>()
     for piece in pieces {
         let o = jobject()
@@ -431,22 +434,58 @@ pub layer HostTools: ToolExecutor needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
+
+/// Appends a privacy-preserving audit record. Tool arguments are never copied
+/// into the audit log because write content and shell commands may contain
+/// credentials; only their length and FNV-1a digest are retained.
+fn audit_tool_execution(config_root: str, call: ToolCall, workspace: str, outcome: str) needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(config_root) catch { _ => () }
+    let path = std.path.join(config_root, "audit.jsonl")
+    let existing = std.sys.Fs.read_text(path) catch { _ => "" }
+    let o = jobject()
+    jput_u64(mut o, "timestamp_ns", std.sys.Clock.wall().ns.to_u64())
+    jput_str(mut o, "event", "tool_execution")
+    jput_str(mut o, "workspace", workspace)
+    jput_str(mut o, "tool", call.name)
+    jput_str(mut o, "outcome", outcome)
+    jput_u64(mut o, "arguments_bytes", call.arguments_json.len())
+    jput_str(mut o, "arguments_fnv1a64", hex64(fnv1a64(call.arguments_json)))
+    existing.push(jencode(jdone(move o)))
+    existing.push("
+")
+    std.sys.write_text(path, existing) catch { _ => () }
+}
+
 pub layer SubagentHostTools(config_root: str): ToolExecutor needs { std.sys.Fs, std.sys.Process } {
     fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
         execute_host_tool(call, workspace, config_root)?
     }
 }
 
-pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, core.ModelProvider, core.PermissionBroker } {
+pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, core.ModelProvider, core.PermissionBroker } {
     fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
-        if call.name == "parallel_tools" {
-            let args = parse_tool_args(call)?
-            parallel_tools_tool(args, workspace, config_root)?
-        } else if call.name == "spawn_agent" {
-            let args = parse_tool_args(call)?
-            spawn_agent_tool(args, workspace, config_root, depth)?
-        } else {
-            execute_host_tool(call, workspace, config_root)?
+        let outcome: std.Result<str, ToolError> = try {
+            if call.name == "parallel_tools" {
+                let args = parse_tool_args(call)?
+                .Ok(parallel_tools_tool(args, workspace, config_root)?)
+            } else if call.name == "spawn_agent" {
+                let args = parse_tool_args(call)?
+                .Ok(spawn_agent_tool(args, workspace, config_root, depth)?)
+            } else {
+                .Ok(execute_host_tool(call, workspace, config_root)?)
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(text) => {
+                audit_tool_execution(config_root, call, workspace, "ok")
+                text
+            },
+            .Err(err) => {
+                audit_tool_execution(config_root, call, workspace, "error")
+                fail err
+            },
         }
     }
 }
@@ -528,7 +567,7 @@ pub layer SubagentTestProvider: ModelProvider {
 }
 
 test "configured host tools can spawn a bounded subagent" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Fixed, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
         std.sys.Fs.make_dir_all("/homeastra")?
         let config = AstraConfig { default_model: "test-model" }
         save_config_at("/homeastra", config)?
@@ -540,7 +579,7 @@ test "configured host tools can spawn a bounded subagent" {
 }
 
 test "configured host tools execute read-only calls concurrently" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Fixed, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
         std.sys.Fs.make_dir_all("/repo")?
         std.sys.write_text("/repo/a.txt", "alpha")?
         std.sys.write_text("/repo/b.txt", "beta")?
@@ -548,5 +587,9 @@ test "configured host tools execute read-only calls concurrently" {
         assert output.contains("alpha")
         assert output.contains("beta")
         assert output.find("alpha")? < output.find("beta")?
+        let audit = std.sys.Fs.read_text("/homeastra/audit.jsonl")?
+        assert audit.contains("parallel_tools")
+        assert audit.contains("read_file")
+        assert !audit.contains("alpha")
     }
 }

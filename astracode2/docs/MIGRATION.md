@@ -54,7 +54,7 @@
 - [x] partial 交互式审批（CLI once/session/deny；Desktop/TUI Allow once/Always/Reject 已实测；rejection feedback 与细粒度规则待实现）
 - [x] partial 审批会话记忆（Desktop/ChannelPermissions 按工具名记忆 Always；细粒度路径/命令规则待实现）
 - [ ] todo 沙箱隔离
-- [ ] todo 操作审计日志
+- [x] partial 操作审计日志（宿主工具调用写入 `audit.jsonl`，记录时间、workspace、工具、结果、参数长度及 FNV 摘要，不复制可能含密钥的参数正文；权限审批细节与统一安全审计 UI 待实现）
 - [ ] todo 密钥零化与系统凭据后端
 
 ## CLI / TUI / 桌面

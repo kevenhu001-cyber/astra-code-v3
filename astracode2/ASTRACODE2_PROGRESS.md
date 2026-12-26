@@ -142,3 +142,5 @@
 - 单元验证：MemFs 下 subagent 完整运行并返回 `subagent done`；parallel read_file 保序包含两个文件内容。核心 29/29 通过。
 - CLI+OpenAI-compatible 协议集成：mock 真实发起 `parallel_tools` 后，session 工具结果包含 `seed` 文件内容和目录列表；`spawn_agent` 后返回 `final_text=hello done`、`turns=2`、`messages=4`。证据：`evidence/parallel-subagent/`。
 - 当前限制：这只是显式工具形式的并行/委派，尚不会在模型一次返回多个工具调用时自动并行；子 Agent 不能并行 fan-out，也不能继续递归 spawn。
+
+- 安全审计第一阶段：ConfiguredHostTools 对宿主工具成功/失败调用写入 `$ASTRACODE_HOME/audit.jsonl`；`parallel_tools` 内部只读子调用也逐条记录。审计只保留参数长度与 FNV-1a 摘要，避免把写入内容、shell 命令或密钥复制进日志。核心仍为 29/29 通过，CLI/Desktop/TUI 均 check 通过。
