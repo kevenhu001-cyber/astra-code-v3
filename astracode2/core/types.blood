@@ -136,6 +136,8 @@ pub enum AgentEvent {
     TurnStarted { turn: u64 },
     TurnFinished { turn: u64 },
     Retrying { attempt: u64, message: str },
+    UserSteered { text: str },
+    ContextCompacted { before_tokens: u64, after_tokens: u64 },
     Done,
     Error { message: str },
 }
@@ -166,6 +168,8 @@ pub struct AgentRunOptions {
     pub temperature: Option<f64> = Option.None,
     pub reasoning_effort: str = "",
     pub provider_retries: u64 = 2,
+    pub context_token_limit: u64 = 0,
+    pub compaction_target_tokens: u64 = 6000,
     pub input_cost_per_million: f64 = 0.0,
     pub output_cost_per_million: f64 = 0.0,
 }

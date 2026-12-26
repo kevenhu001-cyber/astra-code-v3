@@ -9,13 +9,13 @@
 - [x] done 流式文本事件通道（核心）
 - [ ] partial 推理摘要事件（已定义并由 OpenAI-compatible delta 解析，尚未全协议验证）
 - [ ] partial 任务取消（turn/tool 安全点协作取消与 Desktop/TUI 取消 UI 已实测；无法中断单个阻塞 HTTP/工具调用）
-- [ ] todo 追加指令 / steer
+- [x] partial 追加指令 / steer（Desktop/TUI 运行中输入会经 steer channel 在安全点加入对话；CLI 单轮模式尚无交互 steer）
 - [ ] partial 自动重试与错误恢复策略（retryable provider error 自动重试已测试；更完整分类/退避待实现）
 - [ ] todo 并行工具调用
 - [ ] todo 子 Agent 编排
 - [ ] todo 长时间后台任务
 - [ ] todo 计划模式
-- [ ] partial 上下文压缩、Token 精确统计、费用估算（费用估算已接入配置费率；压缩与更精确 tokenizer 待实现）
+- [x] partial 上下文压缩、Token 统计、费用估算（近似 token 统计、阈值压缩、压缩事件与费率成本已实现并单测；精确 tokenizer 与模型-specific 策略待实现）
 - [x] done 会话 JSON 持久化保存/读取/列表
 - [ ] partial 会话恢复（Desktop 可点击恢复持久化会话；fork、rewind、导出、分享待实现）
 
@@ -45,7 +45,7 @@
 - [ ] todo 工作区/多项目管理
 - [ ] todo worktree 管理
 - [ ] todo MCP 客户端/服务器管理
-- [ ] todo Skills、插件、hooks、项目指令
+- [x] partial Skills、项目指令（项目/用户规则加载并注入 system prompt；`.astra`/`.agents`/Claude/Cursor skill 发现与 `list_skills`/`use_skill` 工具已实现；plugins/hooks 待实现）
 
 ## 权限、安全与审计
 
@@ -77,7 +77,7 @@
 
 ## 测试、发行与证据
 
-- [x] done Blood core 单元测试（16 个当前通过）
+- [x] done Blood core 单元测试（26 个当前通过）
 - [x] done Linux CLI 编译与 smoke test（version/doctor/configure/models/sessions）
 - [ ] partial 真实模型 API 端到端测试（三种协议本地集成与桌面端到端已通过；真实商业 API key 尚未配置/验证）
 - [ ] todo TUI/Desktop headless + GUI 测试

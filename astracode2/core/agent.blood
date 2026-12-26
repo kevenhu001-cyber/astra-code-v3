@@ -56,15 +56,123 @@ fn fail_if_cancelled(cancel_ch: std.sync.Channel<u64>, cancel_key: u64, sink: st
     }
 }
 
+fn drain_steered_messages(steer_ch: std.sync.Channel<str>, mut messages: Vec<ChatMessage>, sink: std.sync.Sink<AgentEvent>) -> bool {
+    let changed = false
+    loop {
+        let next = steer_ch.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(text) = next else { break }
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            messages.push(ChatMessage.user(trimmed.clone()))
+            emit_agent_event(sink, AgentEvent.UserSteered { text: trimmed.clone() })
+            changed = true
+        }
+    }
+    changed
+}
+
+
+fn completion_without_events(request: CompletionRequest) -> CompletionResult needs { ModelProvider } fails { ProviderError } {
+    let ch = std.sync.Channel.unbounded<AgentEvent>()
+    let sink = ch.sink()
+    let outcome: std.Result<CompletionResult, ProviderError> = try {
+        .Ok(ModelProvider.complete(request, sink)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close(ch)
+    let _ = std.sync.Channel.into_vec(move ch)
+    outcome?
+}
+
+fn approximate_message_tokens(message: ChatMessage) -> u64 {
+    let chars = message.content.len() + 16u64
+    for call in message.tool_calls {
+        chars += call.name.len() + call.arguments_json.len() + 16u64
+    }
+    (chars / 4u64) + 4u64
+}
+
+pub fn approximate_tokens(messages: Vec<ChatMessage>) -> u64 {
+    let total = 0u64
+    for message in messages {
+        total += approximate_message_tokens(message)
+    }
+    total
+}
+
+fn first_user_text(messages: Vec<ChatMessage>) -> str {
+    for message in messages {
+        if message.role == "user" { return message.content.clone() }
+    }
+    "Continue the coding task.".clone()
+}
+
+fn transcript_excerpt(messages: Vec<ChatMessage>, max_chars: u64) -> str {
+    let text = ""
+    for message in messages {
+        if text.len() >= max_chars { break }
+        text.push("\n[")
+        text.push(message.role)
+        text.push("]\n")
+        let remaining = max_chars - text.len()
+        if message.content.len() > remaining {
+            text.push(message.content[0u64..remaining])
+        } else {
+            text.push(message.content)
+        }
+    }
+    text
+}
+
+/// Compacts the conversation when the approximate context crosses the
+/// configured threshold. Compaction failure is deliberately non-fatal: the
+/// agent continues with the uncompacted history rather than losing user work.
+fn compact_if_needed(mut messages: Vec<ChatMessage>, model: str, options: AgentRunOptions, sink: std.sync.Sink<AgentEvent>) needs { ModelProvider } {
+    if options.context_token_limit == 0u64 { return }
+    let before = approximate_tokens(messages)
+    if before <= options.context_token_limit { return }
+    let transcript = transcript_excerpt(messages, 24000u64)
+    let request = CompletionRequest {
+        model: model.clone(),
+        system_prompt: "You compact coding-agent conversation history. Preserve the user's objective, decisions, file paths, tool results, errors, constraints, and next steps. Return only the compacted state summary.".clone(),
+        messages: [ChatMessage.user(transcript)],
+        tools: [],
+        max_output_tokens: options.compaction_target_tokens,
+        temperature: Option.None,
+        reasoning_effort: "".clone(),
+        stream: false,
+    }
+    let outcome: std.Result<CompletionResult, ProviderError> = try {
+        .Ok(completion_without_events(request)?)
+    } catch {
+        err => .Err(err),
+    }
+    if outcome is .Err(_) { return }
+    let .Ok(result) = outcome else { return }
+    let summary = result.message.content.trim()
+    if summary.is_empty() { return }
+    let original = first_user_text(messages)
+    let compacted: Vec<ChatMessage> = []
+    compacted.push(ChatMessage.user(original))
+    compacted.push(ChatMessage.assistant("Compacted conversation state:\n$summary", []))
+    messages = move compacted
+    let after = approximate_tokens(messages)
+    emit_agent_event(sink, AgentEvent.ContextCompacted { before_tokens: before, after_tokens: after })
+}
+
 /// Runs the shared autonomous agent loop. The concrete model, host tools and
 /// permission UX are supplied as effects by desktop, CLI, TUI or tests.
-pub fn run_agent_with_cancel(
+pub fn run_agent_with_control(
     workspace: str,
     model: str,
     move messages: Vec<ChatMessage>,
     options: AgentRunOptions,
     cancel_ch: std.sync.Channel<u64>,
     cancel_key: u64,
+    steer_ch: std.sync.Channel<str>,
     sink: std.sync.Sink<AgentEvent>,
 ) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
     let total_usage = Usage {}
@@ -72,6 +180,8 @@ pub fn run_agent_with_cancel(
     let turn: u64 = 0u64
     loop {
         fail_if_cancelled(cancel_ch, cancel_key, sink)?
+        drain_steered_messages(steer_ch, mut messages, sink)
+        compact_if_needed(mut messages, model, options, sink)
         if turn >= options.max_turns.to_u64() {
             emit_agent_event(sink, AgentEvent.Error { message: "maximum agent turns reached".clone() })
             fail AgentError.Invalid { message: "maximum agent turns reached".clone() }
@@ -142,6 +252,20 @@ pub fn run_agent_with_cancel(
             messages.push(ChatMessage.tool(call.id, call.name, output))
         }
     }
+}
+
+pub fn run_agent_with_cancel(
+    workspace: str,
+    model: str,
+    move messages: Vec<ChatMessage>,
+    options: AgentRunOptions,
+    cancel_ch: std.sync.Channel<u64>,
+    cancel_key: u64,
+    sink: std.sync.Sink<AgentEvent>,
+) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
+    let steer_ch = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move steer_ch)
+    run_agent_with_control(workspace, model, move messages, options, cancel_ch, cancel_key, steer_ch, sink)?
 }
 
 pub fn run_agent(
@@ -319,5 +443,96 @@ test "agent cooperative cancellation stops before provider execution" {
         std.sync.Channel.release(move events)
         std.sync.Channel.release(move cancel_ch)
         assert outcome is .Err(AgentError.Cancelled)
+    }
+}
+
+test "agent accepts steered user instructions at safe points" {
+    provide { ScriptedTestProvider, EchoTestTools, AllowTestPermissions } {
+        let events = std.sync.Channel.new<AgentEvent>(16u64)
+        let event_sink = events.sink()
+        let cancel_ch = std.sync.Channel.unbounded<u64>()
+        let steer_ch = std.sync.Channel.unbounded<str>()
+        let steer_sink = steer_ch.sink()
+        let _ = steer_sink.send("also inspect the result".clone())
+        std.sync.Sink.release(move steer_sink)
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent_with_control(
+                "/repo",
+                "test-model",
+                [ChatMessage.user("go")],
+                AgentRunOptions {},
+                cancel_ch,
+                1u64,
+                steer_ch,
+                event_sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move event_sink)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move cancel_ch)
+        std.sync.Channel.release(move steer_ch)
+        if outcome is .Ok(result) {
+            assert result.messages.len() == 5u64
+            assert result.messages[1].content == "also inspect the result"
+            assert result.messages[1].role == "user"
+        } else {
+            assert false
+        }
+    }
+}
+
+pub layer CompactTestProvider: ModelProvider {
+    let compaction_calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer drop_u64_mutex(move compaction_calls)
+
+    fn complete(request: CompletionRequest, _sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        if request.system_prompt.contains("compact coding-agent") {
+            let _ = std.sync.Mutex.with<u64, u64>(compaction_calls, |mut count: u64| -> u64 {
+                count += 1u64
+                count
+            })
+            return CompletionResult {
+                message: ChatMessage.assistant("SUMMARY: keep task goal and file decisions", []),
+                usage: Usage { input_tokens: 100, output_tokens: 10 },
+                finish_reason: "stop",
+            }
+        }
+        CompletionResult {
+            message: ChatMessage.assistant("finished", []),
+            usage: Usage { input_tokens: 3, output_tokens: 1 },
+            finish_reason: "stop",
+        }
+    }
+}
+
+test "agent compacts oversized context before completion" {
+    provide { CompactTestProvider, EchoTestTools, AllowTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let filler = "x"
+        for _i in 0..400u64 { filler.push("xxxxxxxxxx") }
+        let messages: Vec<ChatMessage> = [ChatMessage.user("do task"), ChatMessage.assistant(filler, [])]
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent("/repo", "test-model", move messages, AgentRunOptions { context_token_limit: 80u64, compaction_target_tokens: 256u64 }, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close(ch)
+        let events = std.sync.Channel.into_vec(move ch)
+        let .Ok(result) = outcome else {
+            assert false
+            return
+        }
+        assert result.messages.len() == 3u64
+        assert result.messages[0].content == "do task"
+        assert result.messages[1].content.contains("Compacted conversation state")
+        let saw_compact = false
+        for event in events {
+            if event is AgentEvent.ContextCompacted { .. } { saw_compact = true }
+        }
+        assert saw_compact
     }
 }

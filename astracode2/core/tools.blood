@@ -259,28 +259,42 @@ fn git_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Pr
     }
 }
 
+pub fn execute_host_tool(call: ToolCall, workspace: str, config_root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let args = parse_tool_args(call)?
+    if call.name == "read_file" {
+        read_file_tool(args, workspace)?
+    } else if call.name == "write_file" {
+        write_file_tool(args, workspace)?
+    } else if call.name == "replace_in_file" {
+        replace_in_file_tool(args, workspace)?
+    } else if call.name == "apply_patch" {
+        apply_patch_tool(args, workspace)?
+    } else if call.name == "list_dir" {
+        list_dir_tool(args, workspace)?
+    } else if call.name == "search_files" {
+        search_files_tool(args, workspace)?
+    } else if call.name == "shell" {
+        shell_tool(args, workspace)?
+    } else if call.name == "git" {
+        git_tool(args, workspace)?
+    } else if call.name == "list_skills" {
+        skills_json(workspace, config_root)
+    } else if call.name == "use_skill" {
+        load_skill(workspace, config_root, required_arg(args, "name", "use_skill")?)?
+    } else {
+        fail tool_error("unknown tool: ${call.name}", call.name)
+    }
+}
+
 pub layer HostTools: ToolExecutor needs { std.sys.Fs, std.sys.Process } {
     fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
-        let args = parse_tool_args(call)?
-        if call.name == "read_file" {
-            read_file_tool(args, workspace)?
-        } else if call.name == "write_file" {
-            write_file_tool(args, workspace)?
-        } else if call.name == "replace_in_file" {
-            replace_in_file_tool(args, workspace)?
-        } else if call.name == "apply_patch" {
-            apply_patch_tool(args, workspace)?
-        } else if call.name == "list_dir" {
-            list_dir_tool(args, workspace)?
-        } else if call.name == "search_files" {
-            search_files_tool(args, workspace)?
-        } else if call.name == "shell" {
-            shell_tool(args, workspace)?
-        } else if call.name == "git" {
-            git_tool(args, workspace)?
-        } else {
-            fail tool_error("unknown tool: ${call.name}", call.name)
-        }
+        execute_host_tool(call, workspace, "")?
+    }
+}
+
+pub layer ConfiguredHostTools(config_root: str): ToolExecutor needs { std.sys.Fs, std.sys.Process } {
+    fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
+        execute_host_tool(call, workspace, config_root)?
     }
 }
 
@@ -298,6 +312,8 @@ pub fn host_tool_specs() -> Vec<ToolSpec> {
         tool_spec("search_files", "Recursively find workspace files containing exact text. Skips .git, target and node_modules.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"text\"]}"),
         tool_spec("shell", "Run a shell command in the workspace and capture stdout, stderr and exit status.", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}"),
         tool_spec("git", "Run git in the workspace with an argument vector.", "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"args\"]}"),
+        tool_spec("list_skills", "List project and user skills available to this workspace.", "{\"type\":\"object\",\"properties\":{}}"),
+        tool_spec("use_skill", "Load the full instructions for a named skill before performing its workflow.", "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"),
     ]
 }
 
@@ -331,5 +347,17 @@ test "host tools read write replace list and search" {
         assert read_file_tool(read_args, root)? == "hello patched"
         assert list_dir_tool(std.json.Value.parse("{}")?, root)?.contains("a.txt")
         assert search_files_tool(std.json.Value.parse("{\"text\":\"patched\"}")?, root)?.contains("a.txt")
+    }
+}
+
+
+test "configured host tools expose project skills" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/.astra/skills/review")?
+        std.sys.write_text("/repo/.astra/skills/review/SKILL.md", "---\nname: review\ndescription: review carefully\n---\nReview step by step.")?
+        let listed = execute_host_tool(ToolCall { id: "1", name: "list_skills", arguments_json: "{}" }, "/repo", "/homeastra")?
+        assert listed.contains("review carefully")
+        let used = execute_host_tool(ToolCall { id: "2", name: "use_skill", arguments_json: "{\"name\":\"review\"}" }, "/repo", "/homeastra")?
+        assert used.contains("Review step by step.")
     }
 }

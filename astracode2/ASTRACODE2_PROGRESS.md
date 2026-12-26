@@ -111,3 +111,13 @@
 - Desktop 增加运行活动胶囊（Braille spinner + accent pulse）、Cancel 按钮、动画 diff 面板高度、动画 permission 面板高度、动画 Settings 侧边面板；Settings 面板现在展示 model、permission mode、session/workspace 的真实状态。视觉证据：`evidence/desktop-settings-panel.png`、`evidence/desktop-running-cancel-ui.png`、`evidence/desktop-cancelled-run.png`。
 - 实测 Desktop：输入 slow prompt → activity/cancel UI 出现 → Cancel → 挂起权限被自动拒绝 → agent 以 cancelled 结束，未写入文件。
 - 验证：`blood test core` 19/19、`blood test tuiapp` 1/1、`blood check cli/tuiapp/desktop` 通过。
+
+
+### 项目指令、Skills、Steering 与上下文压缩（2026-12-27）
+
+- 新增项目指令加载器：按用户 rules → 文件系统 root 到 workspace 的顺序读取 `Agents.md`/`Claude.md`/`CLAUDE.md`/`CLAUDE.local.md`/`AGENT.md`/`AGENTS.md` 与 `.astra`/`.agents`/`.claude`/`.cursor` rules，越深层越靠后，随后注入共享 system prompt。
+- 新增 Skills 系统首版：扫描 project/user `.astra/skills`、`.agents/skills`、commands 与 Claude/Cursor 兼容目录，解析 SKILL.md/frontmatter，项目作用域优先；Agent 工具新增 `list_skills` 与 `use_skill`，模型可真实读取技能全文。CLI/Desktop/TUI 改用 `ConfiguredHostTools` 并传入配置根。
+- Desktop/TUI 运行中输入不再静默排队，而是通过 steer channel 在安全点作为新的 user message 加入；核心事件 `UserSteered` 已在 CLI/UI 时间线显示。
+- 新增近似 token 统计与自动上下文压缩：超过模型 context window 的 80% 时先调用当前 provider 生成压缩状态，保留原始目标和压缩摘要，并发出 `ContextCompacted` 事件；压缩失败不会丢失会话。CLI/Desktop/TUI 已按模型 `context_window` 接线。
+- 验证：`blood test core` 26/26、`blood test tuiapp` 1/1、`blood check cli/tuiapp/desktop` 全部通过。
+- 当前限制：skills 尚不支持插件命名空间/精细 allowed-tools 执行约束；压缩 token 是近似估算；steering 尚未做 GUI 实测。

@@ -19,6 +19,7 @@ struct TuiState {
     latest_diff: str = ""
     input_cost_per_million: f64 = 0.0
     output_cost_per_million: f64 = 0.0
+    context_window: u64 = 0
     next_run_id: u64 = 1
     current_run_id: u64 = 0
 }
@@ -32,6 +33,7 @@ struct AgentRequest {
     messages: Vec<core.ChatMessage> = []
     input_cost_per_million: f64 = 0.0
     output_cost_per_million: f64 = 0.0
+    context_window: u64 = 0
     run_id: u64 = 0
 }
 
@@ -65,6 +67,7 @@ priv fn agent_worker(
     ui_sink: std.sync.Sink<Msg>,
     waker: terminal.Waker,
     cancel_ch: std.sync.Channel<u64>,
+    steer_ch: std.sync.Channel<str>,
 ) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs } {
     loop {
         let req = req_ch.recv() catch {
@@ -105,6 +108,10 @@ priv fn agent_worker(
                             let _ = forward_sink.send(Msg.Line { text: "permission requested: ${call.name}".clone() })
                             let _ = waker.wake()
                         },
+                        core.AgentEvent.UserSteered { text } => {
+                            let _ = forward_sink.send(Msg.Line { text: "user instruction added: $text".clone() })
+                            let _ = waker.wake()
+                        },
                         core.AgentEvent.Error { message } => {
                             let _ = forward_sink.send(Msg.Line { text: "error: $message".clone() })
                             let _ = waker.wake()
@@ -115,7 +122,7 @@ priv fn agent_worker(
                 std.sync.Sink.release(move forward_sink)
             }
             let result: std.Result<core.AgentRunResult, core.AgentError> = try {
-                .Ok(core.run_agent_with_cancel(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16, input_cost_per_million: req.input_cost_per_million, output_cost_per_million: req.output_cost_per_million }, cancel_ch, req.run_id, event_sink)?)
+                .Ok(core.run_agent_with_control(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16, system_prompt: core.compose_system_prompt(req.workspace, req.config_root, ""), input_cost_per_million: req.input_cost_per_million, output_cost_per_million: req.output_cost_per_million, context_token_limit: (req.context_window * 8u64) / 10u64 }, cancel_ch, req.run_id, steer_ch, event_sink)?)
             } catch {
                 err => .Err(err),
             }
@@ -166,9 +173,19 @@ priv fn send_permission(response_sink: std.sync.Sink<core.PermissionDecision>, m
     let _ = response_sink.try_send(move decision)
 }
 
-priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) needs { std.sys.Env } {
+priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>, steer_sink: std.sync.Sink<str>) needs { std.sys.Env } {
     let prompt = s.input.text().trim()
-    if prompt.is_empty() || s.running { return }
+    if prompt.is_empty() { return }
+    if s.running {
+        if prompt == "/new" { return }
+        if steer_sink.try_send(prompt.clone()) is .Ok(_) {
+            s.messages.push("› $prompt")
+            s.input.set_text("")
+        } else {
+            s.messages.push("error: steering queue is unavailable".clone())
+        }
+        return
+    }
     if prompt == "/new" {
         s.messages.clear()
         s.history.clear()
@@ -180,7 +197,7 @@ priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) ne
     let root = core.config_home()
     let req = AgentRequest {
         prompt: prompt.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone(),
-        session_id: s.session_id.clone(), config_root: root, messages: s.history.clone(), input_cost_per_million: s.input_cost_per_million, output_cost_per_million: s.output_cost_per_million, run_id: s.next_run_id,
+        session_id: s.session_id.clone(), config_root: root, messages: s.history.clone(), input_cost_per_million: s.input_cost_per_million, output_cost_per_million: s.output_cost_per_million, context_window: s.context_window, run_id: s.next_run_id,
     }
     if req_sink.try_send(move req) is .Ok(_) {
         s.current_run_id = s.next_run_id
@@ -212,7 +229,7 @@ priv fn draw(mut s: TuiState, mut v: tui.View<Msg>) {
                 v.text("SESSION", foreground: th.faint.foreground, bold: true)
                 v.text("current", foreground: th.quiet.foreground)
                 v.spacer(.fixed(1), .Fill)
-                v.text(if s.running { "ctrl+c cancel • ctrl+q quit" } else { "ctrl+q quit" }, foreground: th.faint.foreground)
+                v.text(if s.running { "enter steer • ctrl+c cancel • ctrl+q quit" } else { "ctrl+q quit" }, foreground: th.faint.foreground)
             }
             v.col_keyed("main", width: .Fill, height: .Fill, gap: 0) { v =>
                 v.scroll("conversation", width: .Fill, height: .Fill, gap: 1, padding: .all(1), focusable: true, offset_y: s.scroll) { v =>
@@ -318,7 +335,7 @@ priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
     }
 }
 
-priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>, response_sink: std.sync.Sink<core.PermissionDecision>, cancel_sink: std.sync.Sink<u64>) -> tui.Action needs { std.sys.Env } {
+priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>, response_sink: std.sync.Sink<core.PermissionDecision>, cancel_sink: std.sync.Sink<u64>, steer_sink: std.sync.Sink<str>) -> tui.Action needs { std.sys.Env } {
     if ev is terminal.Event.Key { code, mods, kind } {
         if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') {
             if s.permission_pending {
@@ -361,7 +378,7 @@ priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.s
         if kind != terminal.KEY_RELEASE {
             let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
             if action == tui.InputAction.Submit {
-                submit_prompt(mut s, req_sink)
+                submit_prompt(mut s, req_sink, steer_sink)
                 return .Redraw
             }
             if action == tui.InputAction.Changed || action == tui.InputAction.Cancel { return .Redraw }
@@ -383,14 +400,16 @@ priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     }
     let input_cost = 0.0
     let output_cost = 0.0
+    let context_window = 0u64
     for m in config.models {
         if m.id == config.default_model || m.model == model {
             input_cost = m.input_cost_per_million
             output_cost = m.output_cost_per_million
+            context_window = m.context_window
         }
     }
     let now = std.sys.Clock.now()
-    TuiState { workspace, model_id: model, session_id: "s$now".clone(), permission_mode: config.permission_mode.clone(), input_cost_per_million: input_cost, output_cost_per_million: output_cost }
+    TuiState { workspace, model_id: model, session_id: "s$now".clone(), permission_mode: config.permission_mode.clone(), input_cost_per_million: input_cost, output_cost_per_million: output_cost, context_window }
 }
 
 priv fn run_tui(mut state: TuiState, move perm: PermissionUi) -> u8
@@ -407,11 +426,13 @@ priv fn run_tui(mut state: TuiState, move perm: PermissionUi) -> u8
     let req_sink = req_ch.sink()
     let cancel_ch = std.sync.Channel.unbounded<u64>()
     let cancel_sink = cancel_ch.sink()
+    let steer_ch = std.sync.Channel.unbounded<str>()
+    let steer_sink = steer_ch.sink()
     let ui_sink = inbox.sink()
     let PermissionUi { requests: perm_requests, response_sink: perm_response_sink } = move perm
     let status = scope {
         let worker = fork {
-            agent_worker(req_ch, ui_sink, waker, cancel_ch)
+            agent_worker(req_ch, ui_sink, waker, cancel_ch, steer_ch)
         }
         let permission_worker = fork {
             permission_bridge(perm_requests, ui_sink, waker)
@@ -420,10 +441,11 @@ priv fn run_tui(mut state: TuiState, move perm: PermissionUi) -> u8
             mut rt, mut state, config, wake, inbox,
             draw,
             on,
-            { mut s, ev, rx => on_event(mut s, ev, rx, req_sink, perm_response_sink, cancel_sink) },
+            { mut s, ev, rx => on_event(mut s, ev, rx, req_sink, perm_response_sink, cancel_sink, steer_sink) },
         )
         std.sync.Sink.release(move req_sink)
         std.sync.Sink.release(move cancel_sink)
+        std.sync.Sink.release(move steer_sink)
         std.sync.Channel.close(perm_requests)
         let _ = std.tasks.Task.join(move permission_worker)
         let _ = std.tasks.Task.join(move worker)
@@ -431,8 +453,10 @@ priv fn run_tui(mut state: TuiState, move perm: PermissionUi) -> u8
         std.sync.Sink.release(move perm_response_sink)
         std.sync.Channel.close(req_ch)
         std.sync.Channel.close(cancel_ch)
+        std.sync.Channel.close(steer_ch)
         let _ = std.sync.Channel.into_vec(move req_ch)
         let _ = std.sync.Channel.into_vec(move cancel_ch)
+        let _ = std.sync.Channel.into_vec(move steer_ch)
         let _ = std.sync.Channel.into_vec(move perm_requests)
         rc
     }
@@ -449,7 +473,7 @@ priv fn launch_with_router(mut state: TuiState, move config: core.AstraConfig) -
     let permission_response_sink = permission_responses.sink()
     let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
     let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
-    provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
+    provide { core.ConfiguredHostTools(core.config_home()), core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
         run_tui(mut state, move perm)
     }
 }
@@ -478,7 +502,7 @@ pub fn main() -> u8 {
         if selected is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
             let parts = readonly_permission_ui()
-            provide { core.HostTools, core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+            provide { core.ConfiguredHostTools(core.config_home()), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
                 return run_tui(mut state, move parts.0)
             }
         }
@@ -491,7 +515,7 @@ pub fn main() -> u8 {
         if key_result is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
             let parts = readonly_permission_ui()
-            provide { core.HostTools, core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+            provide { core.ConfiguredHostTools(core.config_home()), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
                 return run_tui(mut state, move parts.0)
             }
         }
@@ -499,6 +523,7 @@ pub fn main() -> u8 {
         state.model_id = model0.model.clone()
         state.input_cost_per_million = model0.input_cost_per_million
         state.output_cost_per_million = model0.output_cost_per_million
+        state.context_window = model0.context_window
         let routed_config = core.ensure_model_route(move config, provider, model0.clone(), move api_key)
         let resolved_config = core.resolve_config_api_keys(move routed_config)
         launch_with_router(mut state, move resolved_config)
