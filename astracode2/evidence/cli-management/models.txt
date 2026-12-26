@@ -1,0 +1,4 @@
+  openai/gpt-5.6-sol provider=openai model=gpt-5.6-sol context=1050000 cost_in=5.0 cost_out=30.0 enabled=true
+  openai/gpt-6.2-astra provider=openai model=gpt-6.2-astra context=1050000 cost_in=8.0 cost_out=40.0 enabled=true
+  openai/gpt-6-sol provider=openai model=gpt-6-sol context=1050000 cost_in=2.0 cost_out=10.0 enabled=true
+  openai/gpt-5.2-pro provider=openai model=gpt-5.2-pro context=400000 cost_in=21.0 cost_out=168.0 enabled=true

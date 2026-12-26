@@ -121,3 +121,15 @@
 - 新增近似 token 统计与自动上下文压缩：超过模型 context window 的 80% 时先调用当前 provider 生成压缩状态，保留原始目标和压缩摘要，并发出 `ContextCompacted` 事件；压缩失败不会丢失会话。CLI/Desktop/TUI 已按模型 `context_window` 接线。
 - 验证：`blood test core` 26/26、`blood test tuiapp` 1/1、`blood check cli/tuiapp/desktop` 全部通过。
 - 当前限制：skills 尚不支持插件命名空间/精细 allowed-tools 执行约束；压缩 token 是近似估算；steering 尚未做 GUI 实测。
+
+
+### models.dev、模型/供应商管理、会话命令与桌面视觉增强（2026-12-27）
+
+- 新增 models.dev catalog 同步：`astracode sync-models openai` 通过 Blood HTTP/TLS 客户端真实下载 `https://models.dev/api.json`，缓存 7.2MB 原文并导入 tool-capable、非 deprecated 模型；首次 OpenAI 实测 imported=26、unsupported=15。模型 id、display name、context window、input/output cost、reasoning 均进入配置。证据：`evidence/modelsdev-sync/`。
+- CLI 新增 `providers` 列表/add/remove、`models use/remove/add`、增强版 models 元数据列表、`inspect [--json]`、`usage`、`export` 与 `--resume`；`remove_provider` 会同时移除关联模型并清空失效默认模型。证据：`evidence/cli-management/`。
+- CLI `--resume` 会加载持久化消息继续同一会话，并累计历史 usage；这是真实会话恢复而非重新开场。
+- Desktop 视觉/交互增强：用户消息改为右侧实心气泡，assistant/tool/error/system 消息有类型 badge、状态色与卡片层级；session 列表显示标题并高亮当前项；welcome 增加 Inspect repo / Run tests / Implement feature 快捷 chips；Settings 文案修正为动态 router；Enter 可直接发送。
+- GUI 实测：点击 Inspect repo chip 会填入完整 prompt，按 Enter 后真实启动 Agent，运行胶囊、用户气泡、Tool running 卡片、权限卡和 Steer/Cancel 控件同屏出现。证据：`evidence/desktop-rich-welcome.png`、`evidence/desktop-quick-action.png`、`evidence/desktop-enter-running.png`。
+- Steering GUI 实测：slow run 中输入 `steered note` 并点击 Steer，第二次 provider 请求的用户文本为 `slow write hello steered note`，权限批准后文件真实写入。证据：`evidence/desktop-steering/`。
+- 验证：`blood test core` 27/27、`blood test tuiapp` 1/1、`blood check cli/tuiapp/desktop` 全部通过。
+- 当前限制：models.dev Anthropic/Google sync 尚未实测；usage/export 仅 CLI 基础形态；桌面模型/供应商管理页、交互式 PTY 终端仍未完成。

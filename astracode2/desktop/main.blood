@@ -35,6 +35,7 @@ struct DesktopState {
 
 enum Msg {
     Composer { change: ui.FieldChange }
+    PromptPreset { text: str }
     Send
     CancelRun
     ToggleModelMenu
@@ -103,19 +104,104 @@ fn solid_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, theme: ui
     v.button_box(key, label, .Fixed { pt: width }, .Fixed { pt: 34.0 }, st, move msg)
 }
 
-fn message_bubble(mut v: ui.View<Msg>, key: str, text: str, user: bool, theme: ui.tokens.Theme) {
-    let t = chrome_theme(theme)
-    let bg = if user { t.accent.with_alpha(0.20) } else { t.surface }
+fn strip_prefix(text: str, prefix: str) -> str {
+    if text.starts_with(prefix) {
+        text[prefix.len()..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+fn message_parts(text: str) -> (str, str, str) {
+    if text.starts_with("You: ") {
+        ("user", "You", strip_prefix(text, "You: "))
+    } else if text.starts_with("Astracode error:") {
+        ("error", "Error", strip_prefix(text, "Astracode error:"))
+    } else if text.starts_with("error:") {
+        ("error", "Error", strip_prefix(text, "error:"))
+    } else if text.starts_with("Astracode: ") {
+        ("assistant", "Astracode", strip_prefix(text, "Astracode: "))
+    } else if text.starts_with("• tool ") {
+        ("tool", "Tool running", strip_prefix(text, "• tool "))
+    } else if text.starts_with("✓ ") {
+        ("tool-done", "Tool completed", strip_prefix(text, "✓ "))
+    } else if text.starts_with("✗ ") {
+        ("error", "Tool failed", strip_prefix(text, "✗ "))
+    } else if text.starts_with("user instruction added:") {
+        ("system", "Steering", strip_prefix(text, "user instruction added:"))
+    } else if text.starts_with("Permission ") {
+        ("system", "Permission", text.clone())
+    } else if text.starts_with("Cancellation ") {
+        ("error", "Cancellation", text.clone())
+    } else {
+        ("assistant", "Astracode", text.clone())
+    }
+}
+
+fn message_badge(mut v: ui.View<Msg>, label: str, color: ui.Color) {
     let st = v.style(ui.Style {
-        pad: ui.Insets.xy(12.0, 10.0)
-        radius: 12.0
-        bg: .Some(bg)
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+        pad: ui.Insets.xy(7.0, 3.0)
+        radius: 999.0
+        bg: .Some(color.with_alpha(0.14))
         border_w: 1.0
-        border: .Some(t.border.with_alpha(0.55))
-        color: .Some(t.text)
+        border: .Some(color.with_alpha(0.24))
+        color: .Some(color)
     })
-    v.col(key, ui.Box { style: st, w: .Fill }) { mut v =>
-        v.text("text", text, v.style(ui.Style { color: .Some(t.text) }))
+    v.text("badge", label, st)
+}
+
+fn message_card(mut v: ui.View<Msg>, key: str, text: str, theme: ui.tokens.Theme) {
+    let t = chrome_theme(theme)
+    let parts = message_parts(text)
+    let kind = parts.0
+    let user = kind == "user"
+    let accent = t.accent
+    let green = ui.Color.from_rgb(0x22c55eu32, 1.0)
+    let red = ui.Color.from_rgb(0xef4444u32, 1.0)
+    let amber = ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    let color = if user { accent } else if kind == "tool-done" { green } else if kind == "error" { red } else if kind == "tool" { amber } else if kind == "system" { t.muted } else { accent }
+    if user {
+        v.row(key, ui.Box { w: .Fill, justify: .End }) { mut v =>
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(13.0, 10.0)
+                radius: 14.0
+                bg: .Some(accent.with_alpha(0.92))
+                color: .Some(ui.Color.srgb(255u8,255u8,255u8,1.0))
+            })
+            v.col("bubble", ui.Box { style: st, max_w: 680.0, gap: 4.0 }) { mut v =>
+                v.text("who", "YOU", v.style(ui.Style { color: .Some(ui.Color.srgb(255u8,255u8,255u8,0.68)), font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD) }))
+                v.text("text", parts.2, v.style(ui.Style { color: .Some(ui.Color.srgb(255u8,255u8,255u8,1.0)), font: ui.Font.sized(13.0, 0u8) }))
+            }
+        }
+    } else {
+        let bg = if kind == "error" {
+            ui.Color.over_srgb(t.surface, red, 0.08)
+        } else if kind == "tool" || kind == "tool-done" {
+            ui.Color.over_srgb(t.surface, color, 0.055)
+        } else if kind == "system" {
+            t.surface.with_alpha(0.62)
+        } else {
+            t.surface
+        }
+        let st = v.style(ui.Style {
+            pad: ui.Insets.xy(12.0, 10.0)
+            radius: 13.0
+            bg: .Some(bg)
+            border_w: 1.0
+            border: .Some(color.with_alpha(if kind == "assistant" { 0.22 } else { 0.38 }))
+            color: .Some(t.text)
+        })
+        v.col(key, ui.Box { style: st, w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("meta", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                message_badge(mut v, parts.1, color)
+                if kind == "tool" {
+                    v.text("pending", "awaiting result", v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(10.0, 0u8) }))
+                }
+            }
+            let mono = kind == "tool" || kind == "tool-done"
+            v.text("text", parts.2, v.style(ui.Style { color: .Some(if kind == "system" { t.muted } else { t.text }), font: ui.Font.sized(if mono { 11.5 } else { 13.0 }, if mono { ui.FACE_MONO } else { 0u8 }) }))
+        }
     }
 }
 
@@ -169,7 +255,18 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                     v.text("empty", "No saved sessions", muted_st)
                 } else {
                     for i in 0..s.sessions.len() {
-                        v.text("s$i", s.sessions[i], muted_st)
+                        let session_title = if i < s.session_cache.len() && !s.session_cache[i].title.is_empty() { s.session_cache[i].title.clone() } else { s.sessions[i].clone() }
+                        let current = s.session_cache.len() > i && s.session_cache[i].id == s.session_id
+                        let row_st = v.style(ui.Style {
+                            pad: ui.Insets.xy(9.0, 7.0)
+                            radius: 8.0
+                            bg: .Some(if current { t.accent.with_alpha(0.12) } else { t.surface.with_alpha(0.34) })
+                            border_w: 1.0
+                            border: .Some(if current { t.accent.with_alpha(0.30) } else { t.border.with_alpha(0.28) })
+                            color: .Some(if current { t.text } else { t.muted })
+                            font: ui.Font.sized(11.0, if current { ui.FACE_SEMIBOLD } else { 0u8 })
+                        })
+                        v.text("s$i", session_title, row_st)
                         v.on_click(.OpenSession { index: i })
                     }
                 }
@@ -203,11 +300,15 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                         v.col("welcome", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
                             v.text("welcome-title", "What should Astracode build?", title_st)
                             v.text("welcome-copy", "Ask for a code change, inspection, test run, or repair. The desktop, CLI, and TUI share the same core engine.", muted_st)
+                            v.row("quick-actions", ui.Box { gap: 8.0 }) { mut v =>
+                                ui.kit.button(mut v, "qa-inspect", "Inspect repo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 999.0 }, s.theme, .PromptPreset { text: "Inspect this repository, summarize its architecture, and identify the safest next improvement.".clone() })
+                                ui.kit.button(mut v, "qa-test", "Run tests", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 999.0 }, s.theme, .PromptPreset { text: "Run the relevant test suite, diagnose failures, and fix what is broken.".clone() })
+                                ui.kit.button(mut v, "qa-feature", "Implement feature", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 999.0 }, s.theme, .PromptPreset { text: "Implement the next missing product feature end to end and verify it.".clone() })
+                            }
                         }
                     } else {
                         for i in 0..s.messages.len() {
-                            let user = s.messages[i].starts_with("You: ")
-                            message_bubble(mut v, "m$i", s.messages[i], user, s.theme)
+                            message_card(mut v, "m$i", s.messages[i], s.theme)
                         }
                     }
                 }
@@ -258,7 +359,7 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                 v.text("settings-model-label", "MODEL", small_st)
                 v.col("settings-model-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
                     v.text("settings-model", s.model_id, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
-                    v.text("settings-model-note", "Provider routing is launch-bound in this build", muted_st)
+                    v.text("settings-model-note", "Dynamic provider routing is active in this build", muted_st)
                 }
                 v.text("settings-permission-label", "PERMISSIONS", small_st)
                 v.col("settings-permission-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
@@ -275,6 +376,7 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
             }
         }
     }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
 }
 
@@ -464,6 +566,9 @@ fn on(
 ) -> ui.Cmds<Msg> {
     match msg {
         .Composer { change } => { let _ = s.composer.apply_change(change) }
+        .PromptPreset { text } => {
+            s.composer.set(text)
+        }
         .Send => {
             let text = s.composer.value.trim()
             if !text.is_empty() && s.running {

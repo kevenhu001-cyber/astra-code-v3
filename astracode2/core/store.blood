@@ -179,3 +179,23 @@ test "config and session json roundtrip in memory fs" {
         assert list_session_ids_at(root, "/repo")? == ["s1"]
     }
 }
+
+pub fn remove_provider(move config: AstraConfig, id: str) -> AstraConfig {
+    let providers: Vec<ProviderConfig> = []
+    for i in 0..config.providers.len() {
+        if config.providers[i].id != id {
+            providers.push(config.providers[i].clone())
+        }
+    }
+    config.providers = move providers
+    let models: Vec<ModelConfig> = []
+    for i in 0..config.models.len() {
+        if config.models[i].provider_id != id {
+            models.push(config.models[i].clone())
+        } else if config.default_model == config.models[i].id {
+            config.default_model = ""
+        }
+    }
+    config.models = move models
+    config
+}

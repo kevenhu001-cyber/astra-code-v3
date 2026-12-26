@@ -17,7 +17,7 @@
 - [ ] todo 计划模式
 - [x] partial 上下文压缩、Token 统计、费用估算（近似 token 统计、阈值压缩、压缩事件与费率成本已实现并单测；精确 tokenizer 与模型-specific 策略待实现）
 - [x] done 会话 JSON 持久化保存/读取/列表
-- [ ] partial 会话恢复（Desktop 可点击恢复持久化会话；fork、rewind、导出、分享待实现）
+- [x] partial 会话恢复（Desktop 可点击恢复；CLI `--resume` 可继续持久化会话；`export` Markdown 已实现；fork/rewind/share 待实现）
 
 ## 模型生态与 BYOK
 
@@ -28,8 +28,8 @@
 - [x] done models 配置管理与默认模型
 - [x] done Anthropic Messages 适配器（请求、非流式、SSE 文本/工具调用增量；本地协议集成通过）
 - [x] done Gemini generateContent/streamGenerateContent 适配器（文本与 functionCall；本地协议集成通过）
-- [ ] todo models.dev 目录同步与本地缓存
-- [ ] partial 自定义供应商/模型删除、切换 UI/命令（Desktop 选择器已映射真实 model id；跨 provider 路由与删除管理待实现）
+- [x] partial models.dev 目录同步与本地缓存（CLI `sync-models` 已真实下载 api.json、缓存并导入 OpenAI 工具模型；Anthropic/Google 路径已实现但尚未逐 provider 实测）
+- [x] partial 自定义供应商/模型删除、切换 UI/命令（CLI providers/models add/remove/use 与 models.dev 元数据已实现；Desktop 选择器映射真实 model id；完整图形化管理页待实现）
 - [ ] todo 安全凭据存储（OS keychain 或加密存储）
 
 ## 工具与工作区
@@ -72,12 +72,12 @@
 
 来源：`xai-grok-pager/src/app/cli.rs` 与用户指南。目标是逐项映射或明确替代。
 
-- [ ] todo `agent`, `inspect`, `doctor`, `leader`, `configure`, `mcp`, `plugin`, `memory`, `models`, `sessions`, `usage`, `setup`, `share`, `wrap`, `export`, `trace`, `update`, `version`, `completions`, `worktree`, `disk-usage`, `workspace`, `dashboard`
+- [ ] partial `agent`, `inspect`, `doctor`, `leader`, `configure`, `mcp`, `plugin`, `memory`, `models`, `sessions`, `usage`, `setup`, `share`, `wrap`, `export`, `trace`, `update`, `version`, `completions`, `worktree`, `disk-usage`, `workspace`, `dashboard`（已迁移 inspect/doctor/configure/models/sessions/usage/export/version 的核心形态；其余待实现）
 - [ ] todo slash commands：`/new` `/resume` `/dashboard` `/compact` `/context` `/session-info` `/fork` `/rewind` `/edit-prompt` `/copy` `/export` `/quit` `/home` `/delete` `/rename` `/model` `/effort` `/always-approve` `/auto` `/multiline` `/history` `/compact-mode` `/vim-mode` `/minimal` `/fullscreen` `/plan` `/view-plan` `/memory` `/flush` `/dream` `/remember` `/hooks` `/plugins` `/marketplace` `/skills` `/imagine` `/imagine-video` `/loop` `/goal` `/deep-research` `/workflow` `/workflows` `/theme` `/feedback` `/btw` `/mcps` `/doctor` `/release-notes` `/docs` `/tutorial` `/import-claude`
 
 ## 测试、发行与证据
 
-- [x] done Blood core 单元测试（26 个当前通过）
+- [x] done Blood core 单元测试（27 个当前通过）
 - [x] done Linux CLI 编译与 smoke test（version/doctor/configure/models/sessions）
 - [ ] partial 真实模型 API 端到端测试（三种协议本地集成与桌面端到端已通过；真实商业 API key 尚未配置/验证）
 - [ ] todo TUI/Desktop headless + GUI 测试
