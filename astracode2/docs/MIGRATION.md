@@ -38,7 +38,7 @@
 - [x] done read_file / write_file / replace_in_file / list_dir / search_files
 - [x] done shell（超时、stdout、stderr、exit code）
 - [x] done git 参数执行
-- [ ] todo 通用 patch/diff 应用与审查面板数据模型
+- [ ] partial 通用 patch/diff（write/replace 已生成真实 unified diff，Desktop/TUI 有彩色审查面板；独立 patch 工具和逐 hunk 审批待实现）
 - [ ] todo LSP 集成
 - [ ] todo 集成终端/PTY
 - [ ] todo 文件监听
@@ -66,7 +66,7 @@
 - [ ] todo 原版完整 CLI 参数兼容层
 - [ ] partial TUI 全屏交互界面（多行输入、异步流式、工具时间线、权限审批、多轮会话已实测；命令/会话/主题/终端面板待实现）
 - [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换、异步流式、权限审批卡；仍需多轮视觉/交互打磨）
-- [ ] todo 深色/浅色主题、动画、设置页、Diff 面板、终端面板
+- [ ] partial 深色/浅色主题、动画、设置页、Diff 面板、终端面板（主题切换与 Diff 面板已有；动画/完整设置/终端待实现）
 
 ## 原版命令迁移（首批清单）
 

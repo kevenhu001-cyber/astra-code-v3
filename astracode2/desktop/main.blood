@@ -22,6 +22,7 @@ struct DesktopState {
     permission_mode: str = "default"
     session_cache: Vec<core.Session> = []
     session_seq: u64 = 0
+    latest_diff: str = ""
 }
 
 enum Msg {
@@ -39,6 +40,7 @@ enum Msg {
     Line { text: str }
     Done { text: str, input_tokens: u64, output_tokens: u64, messages: Vec<core.ChatMessage> }
     Failed { text: str }
+    Diff { text: str }
     PermissionAllowOnce
     PermissionAllowAlways
     PermissionReject
@@ -187,6 +189,30 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if !s.latest_diff.is_empty() {
+                v.col("diff-panel", ui.Box { w: .Fill, h: .Fixed(150.0), style: panel_bg, pad: ui.Insets.all(10.0), gap: 6.0 }) { mut v =>
+                    v.text("diff-title", "Diff review", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.scroll("diff-scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+                        let diff_lines = std.text.split(s.latest_diff, "\n")
+                        let added = ui.Color.from_rgb(0x22c55eu32, 1.0)
+                        let removed = ui.Color.from_rgb(0xef4444u32, 1.0)
+                        let range = ui.Color.from_rgb(0x38bdf8u32, 1.0)
+                        for i in 0..diff_lines.len() {
+                            let line = diff_lines[i]
+                            let color = if line.starts_with("+") && !line.starts_with("+++") {
+                                added
+                            } else if line.starts_with("-") && !line.starts_with("---") {
+                                removed
+                            } else if line.starts_with("@@") {
+                                range
+                            } else {
+                                t.text
+                            }
+                            v.text("dl$i", line, v.style(ui.Style { color: .Some(color), font: ui.Font.sized(11.0, ui.FACE_MONO) }))
+                        }
+                    }
+                }
+            }
             if s.pending_permissions.len() > 0u64 {
                 permission_card(mut v, s.pending_permissions[0u64], s.theme)
             }
@@ -227,7 +253,13 @@ fn desktop_agent_worker(
                         },
                         core.AgentEvent.ToolCallFinished { call, output, is_error } => {
                             let mark = if is_error { "✗" } else { "✓" }
-                            let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $output".clone() })
+                            let diff_text = core.json_field_or_empty(output, "diff")
+                            if diff_text.is_empty() {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $output".clone() })
+                            } else {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: file updated".clone() })
+                                let _ = forward_sink.send(Msg.Diff { text: diff_text })
+                            }
                         },
                         core.AgentEvent.Error { message } => {
                             let _ = forward_sink.send(Msg.Line { text: "error: $message".clone() })
@@ -298,6 +330,9 @@ fn apply_agent_update(mut s: DesktopState, move msg: Msg) {
             s.messages.push("Astracode error: $text")
             s.running = false
             s.stream_open = false
+        },
+        .Diff { text } => {
+            s.latest_diff = text.clone()
         },
         _ => (),
     }
@@ -390,7 +425,7 @@ fn on(
             drain_permission_requests(mut s, perm)
             if s.running { cmds.after(std.time.millis(80i64), .Tick) }
         }
-        .Stream { .. } | .Line { .. } | .Done { .. } | .Failed { .. } => apply_agent_update(mut s, move msg),
+        .Stream { .. } | .Line { .. } | .Done { .. } | .Failed { .. } | .Diff { .. } => apply_agent_update(mut s, move msg),
         .PermissionAllowOnce => {
             answer_permission(mut s, perm, core.PermissionDecision.Allow)
             s.messages.push("Permission allowed once.".clone())
@@ -419,6 +454,7 @@ fn on(
                     if !loaded.model.is_empty() { s.model_id = loaded.model.clone() }
                     s.history = loaded.messages.clone()
                     append_history_view(mut s, loaded.messages.clone())
+                    s.latest_diff = ""
                     s.running = false
                 }
             }
@@ -430,6 +466,7 @@ fn on(
             s.composer.set("")
             s.history.clear()
             s.stream_open = false
+            s.latest_diff = ""
             s.session_seq += 1u64
             s.session_id = "${s.session_id}-${s.session_seq}".clone()
         }

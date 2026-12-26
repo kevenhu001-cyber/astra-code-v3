@@ -56,8 +56,30 @@ fn read_file_tool(args: view std.json.Value, workspace: str) -> str needs { std.
     }
 }
 
+fn unified_diff_text(old: str, new: str, path: str) -> str {
+    let old_label = "a/$path"
+    let new_label = "b/$path"
+    let patch = diff.format_unified(old, new, old_label, new_label, 3u64)
+    let text = patch.into_str_lossy()
+    if text.len() > 12000u64 {
+        "${text[0u64..12000u64]}
+...[diff truncated]"
+    } else {
+        text
+    }
+}
+
+fn write_result_json(path: str, diff_text: str) -> str {
+    let o = jobject()
+    jput_bool(mut o, "ok", true)
+    jput_str(mut o, "path", path)
+    jput_str(mut o, "diff", diff_text)
+    jencode(jdone(move o))
+}
+
 fn write_file_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
-    let path = workspace_path(workspace, required_arg(args, "path", "write_file")?, "write_file")?
+    let rel_path = required_arg(args, "path", "write_file")?
+    let path = workspace_path(workspace, rel_path, "write_file")?
     let content = required_arg(args, "content", "write_file")?
     if optional_arg(args, "create_dirs") == "true" {
         let parent = std.path.parent_in(std.path.host_flavor(), path) catch {
@@ -67,14 +89,16 @@ fn write_file_tool(args: view std.json.Value, workspace: str) -> str needs { std
             std.sys.Fs.make_dir_all(parent) catch { _ => () }
         }
     }
+    let old = std.sys.Fs.read_text(path) catch { _ => "" }
     std.sys.write_text(path, content) catch {
         std.sys.IoError { .. } => fail io_tool_error("write_file", path),
     }
-    "{\"ok\":true,\"path\":${json_quote(path)}}"
+    write_result_json(path, unified_diff_text(old, content, rel_path))
 }
 
 fn replace_in_file_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
-    let path = workspace_path(workspace, required_arg(args, "path", "replace_in_file")?, "replace_in_file")?
+    let rel_path = required_arg(args, "path", "replace_in_file")?
+    let path = workspace_path(workspace, rel_path, "replace_in_file")?
     let old = required_arg(args, "old", "replace_in_file")?
     let new = required_arg(args, "new", "replace_in_file")?
     let text = std.sys.Fs.read_text(path) catch {
@@ -95,7 +119,7 @@ fn replace_in_file_tool(args: view std.json.Value, workspace: str) -> str needs 
     std.sys.write_text(path, updated) catch {
         std.sys.IoError { .. } => fail io_tool_error("replace_in_file", path),
     }
-    "{\"ok\":true,\"path\":${json_quote(path)}}"
+    write_result_json(path, unified_diff_text(text, updated, rel_path))
 }
 
 fn list_dir_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
@@ -267,7 +291,9 @@ test "host tools read write replace list and search" {
         let root = "/repo"
         std.sys.Fs.make_dir_all(root)?
         let write_args = std.json.Value.parse("{\"path\":\"a.txt\",\"content\":\"hello world\"}")?
-        assert write_file_tool(write_args, root)?.contains("\"ok\":true")
+        let written = write_file_tool(write_args, root)?
+        assert written.contains("\"ok\":true")
+        assert written.contains("+++ b/")
         let read_args = std.json.Value.parse("{\"path\":\"a.txt\"}")?
         assert read_file_tool(read_args, root)? == "hello world"
         let replace_args = std.json.Value.parse("{\"path\":\"a.txt\",\"old\":\"world\",\"new\":\"astra\"}")?

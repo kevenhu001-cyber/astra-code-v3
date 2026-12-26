@@ -84,3 +84,12 @@
 - 桌面启动时加载当前 workspace 的持久化会话索引与内容缓存；侧边栏会话可点击，点击后重建用户/助手/工具消息视图、恢复 `history`、会话 id 和模型，后续 prompt 会携带恢复后的上下文。
 - Linux GUI 实测：点击 `/tmp/astra-perm-test` 下的既有会话后，桌面正确显示 `write hello`、工具结果和最终回答。证据：`evidence/desktop-session-restored.png`。
 - 模型选择器现在会把选择项映射到配置中的真实后端 model id；跨供应商动态路由仍未完成，当前切换只在同一 provider 或兼容 endpoint 下视为有效。
+
+
+### Diff 审查面板落地（2026-12-27）
+
+- 引入 Blood 官方 `pkg/diff`；`write_file` 与 `replace_in_file` 现在生成真实 unified diff，并作为结构化 JSON 的 `diff` 字段随工具结果进入会话历史。
+- CLI 协议集成实测：工具结果包含 `--- a/hello.txt` / `+++ b/hello.txt` / `@@` / `+hello from integration`，文件仍真实写入；`blood test core` 16/16 通过。
+- 桌面端新增 Diff review 面板，工具完成后展示补丁；TUI 也展示 diff 区。两端已改为按行着色：新增绿色、删除红色、hunk range 蓝色、上下文弱化。
+- Linux GUI 实测证据：`evidence/desktop-diff-panel.png`。
+- 当前限制：diff 面板还不是并排/内联可折叠代码审查器，也没有逐 hunk approve/reject；工具结果中的 diff 是审查数据基础。

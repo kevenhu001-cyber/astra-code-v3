@@ -16,6 +16,7 @@ struct TuiState {
     permission_args: str = ""
     permission_workspace: str = ""
     permission_mode: str = "default"
+    latest_diff: str = ""
 }
 
 struct AgentRequest {
@@ -38,6 +39,7 @@ enum Msg {
     Done { text: str, input_tokens: u64, output_tokens: u64, messages: Vec<core.ChatMessage> }
     Failed { text: str }
     Permission { tool: str, args: str, workspace: str }
+    Diff { text: str }
     NewSession
     Quit
 }
@@ -81,9 +83,14 @@ priv fn agent_worker(
                             let _ = waker.wake()
                         },
                         core.AgentEvent.ToolCallFinished { call, output, is_error } => {
-                            let first = output.clone()
                             let mark = if is_error { "✗" } else { "✓" }
-                            let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $first".clone() })
+                            let diff_text = core.json_field_or_empty(output, "diff")
+                            if diff_text.is_empty() {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $output".clone() })
+                            } else {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: file updated".clone() })
+                                let _ = forward_sink.send(Msg.Diff { text: diff_text })
+                            }
                             let _ = waker.wake()
                         },
                         core.AgentEvent.PermissionRequested { call } => {
@@ -157,6 +164,7 @@ priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) ne
     if prompt == "/new" {
         s.messages.clear()
         s.history.clear()
+        s.latest_diff = ""
         s.input.set_text("")
         return
     }
@@ -214,6 +222,24 @@ priv fn draw(mut s: TuiState, mut v: tui.View<Msg>) {
                         }
                     }
                 }
+                if !s.latest_diff.is_empty() {
+                    v.col_keyed("diff", width: .Fill, height: .fixed(8), gap: 0, padding: .x(1), background: th.sunken) { v =>
+                        v.text("DIFF REVIEW", foreground: th.accent.foreground, bold: true)
+                        let diff_lines = std.text.split(s.latest_diff, "\n")
+                        for i in 0..diff_lines.len() {
+                            let line = diff_lines[i]
+                            if line.starts_with("+") && !line.starts_with("+++") {
+                                v.text(line, foreground: th.ok.foreground, wrap: true)
+                            } else if line.starts_with("-") && !line.starts_with("---") {
+                                v.text(line, foreground: th.danger.foreground, wrap: true)
+                            } else if line.starts_with("@@") {
+                                v.text(line, foreground: th.link.foreground, wrap: true)
+                            } else {
+                                v.text(line, foreground: th.quiet.foreground, wrap: true)
+                            }
+                        }
+                    }
+                }
                 if s.permission_pending {
                     v.col_keyed("permission", width: .Fill, height: .fixed(5), gap: 0, padding: .x(1), background: th.raised) { v =>
                         v.text("PERMISSION REQUIRED", foreground: th.warn.foreground, bold: true)
@@ -264,6 +290,7 @@ priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
             .Redraw
         },
         .Failed { text } => { s.messages.push("error: $text"); s.running = false; s.stream_open = false; .Redraw },
+        .Diff { text } => { s.latest_diff = text.clone(); .Redraw },
         .Permission { tool, args, workspace } => {
             s.permission_pending = true
             s.permission_tool = tool.clone()

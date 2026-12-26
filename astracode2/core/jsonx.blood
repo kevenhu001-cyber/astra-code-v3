@@ -103,3 +103,10 @@ test "json object and list construction" {
 test "json quoting escapes controls" {
     assert json_quote("a\"b\n") == "\"a\\\"b\\n\""
 }
+
+pub fn json_field_or_empty(text: str, key: str) -> str {
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return "",
+    }
+    value_str_at(parsed, key) ?? ""
+}
