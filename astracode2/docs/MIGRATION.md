@@ -1,0 +1,95 @@
+# Astracode 2.0 功能迁移与验收清单
+
+状态标记：`done` 已有真实实现并通过当前自动测试；`partial` 已有实现但能力/验证不完整；`todo` 未实现；`blocked` 存在外部技术阻塞。
+
+## 核心 Agent 与运行时
+
+- [x] done 共享核心类型：供应商、模型、消息、工具、用量、会话、权限、Agent 事件
+- [x] done 事件驱动 Agent 循环（多轮、工具调用、权限决策、错误消息、用量累计）
+- [x] done 流式文本事件通道（核心）
+- [ ] partial 推理摘要事件（已定义并由 OpenAI-compatible delta 解析，尚未全协议验证）
+- [ ] partial 任务取消（类型已定义，运行时控制未完成）
+- [ ] todo 追加指令 / steer
+- [ ] todo 自动重试与错误恢复策略
+- [ ] todo 并行工具调用
+- [ ] todo 子 Agent 编排
+- [ ] todo 长时间后台任务
+- [ ] todo 计划模式
+- [ ] todo 上下文压缩、Token 精确统计、费用估算
+- [x] done 会话 JSON 持久化保存/读取/列表
+- [ ] todo 会话恢复、fork、rewind、导出、分享
+
+## 模型生态与 BYOK
+
+- [x] done 供应商与模型独立配置结构
+- [x] done OpenAI-compatible chat/completions 请求生成与非流式响应解析
+- [x] done OpenAI-compatible SSE 流式增量、工具调用增量、usage 解析
+- [x] done API key 环境变量解析，不把密钥打印到输出
+- [x] done models 配置管理与默认模型
+- [x] done Anthropic Messages 适配器（请求、非流式、SSE 文本/工具调用增量；本地协议集成通过）
+- [x] done Gemini generateContent/streamGenerateContent 适配器（文本与 functionCall；本地协议集成通过）
+- [ ] todo models.dev 目录同步与本地缓存
+- [ ] todo 自定义供应商/模型删除、切换 UI/命令
+- [ ] todo 安全凭据存储（OS keychain 或加密存储）
+
+## 工具与工作区
+
+- [x] done workspace 路径约束，拒绝越界路径
+- [x] done read_file / write_file / replace_in_file / list_dir / search_files
+- [x] done shell（超时、stdout、stderr、exit code）
+- [x] done git 参数执行
+- [ ] todo 通用 patch/diff 应用与审查面板数据模型
+- [ ] todo LSP 集成
+- [ ] todo 集成终端/PTY
+- [ ] todo 文件监听
+- [ ] todo 工作区/多项目管理
+- [ ] todo worktree 管理
+- [ ] todo MCP 客户端/服务器管理
+- [ ] todo Skills、插件、hooks、项目指令
+
+## 权限、安全与审计
+
+- [x] done 权限策略层：readonly/default/auto/always-approve、allow/deny 列表
+- [x] done 默认只读工具自动允许，写操作默认需要审批
+- [x] partial CLI 交互式审批（once/session/deny；TUI/Desktop 待实现）
+- [ ] todo 审批会话记忆细粒度规则
+- [ ] todo 沙箱隔离
+- [ ] todo 操作审计日志
+- [ ] todo 密钥零化与系统凭据后端
+
+## CLI / TUI / 桌面
+
+- [x] done CLI 可执行程序骨架与真实核心连接
+- [x] done CLI：version/doctor/configure/models/sessions
+- [x] done CLI：positional/-p 自主编程入口
+- [x] done CLI 实时流式事件渲染（本地协议集成通过）
+- [ ] todo 原版完整 CLI 参数兼容层
+- [ ] todo TUI 全屏交互界面
+- [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换；仍需多轮视觉/交互打磨）
+- [ ] todo 深色/浅色主题、动画、设置页、Diff 面板、终端面板
+
+## 原版命令迁移（首批清单）
+
+来源：`xai-grok-pager/src/app/cli.rs` 与用户指南。目标是逐项映射或明确替代。
+
+- [ ] todo `agent`, `inspect`, `doctor`, `leader`, `configure`, `mcp`, `plugin`, `memory`, `models`, `sessions`, `usage`, `setup`, `share`, `wrap`, `export`, `trace`, `update`, `version`, `completions`, `worktree`, `disk-usage`, `workspace`, `dashboard`
+- [ ] todo slash commands：`/new` `/resume` `/dashboard` `/compact` `/context` `/session-info` `/fork` `/rewind` `/edit-prompt` `/copy` `/export` `/quit` `/home` `/delete` `/rename` `/model` `/effort` `/always-approve` `/auto` `/multiline` `/history` `/compact-mode` `/vim-mode` `/minimal` `/fullscreen` `/plan` `/view-plan` `/memory` `/flush` `/dream` `/remember` `/hooks` `/plugins` `/marketplace` `/skills` `/imagine` `/imagine-video` `/loop` `/goal` `/deep-research` `/workflow` `/workflows` `/theme` `/feedback` `/btw` `/mcps` `/doctor` `/release-notes` `/docs` `/tutorial` `/import-claude`
+
+## 测试、发行与证据
+
+- [x] done Blood core 单元测试（12 个当前通过）
+- [x] done Linux CLI 编译与 smoke test（version/doctor/configure/models/sessions）
+- [ ] partial 真实模型 API 端到端测试（三种协议本地集成与桌面端到端已通过；真实商业 API key 尚未配置/验证）
+- [ ] todo TUI/Desktop headless + GUI 测试
+- [ ] todo 性能/稳定性/长会话测试
+- [ ] todo Linux AppImage/DEB
+- [ ] todo Windows MSI/EXE
+- [ ] todo macOS DMG
+- [ ] todo GitHub Actions 跨平台构建
+- [ ] todo MP4 端到端视频、截图、日志、性能报告
+
+## 已知技术风险
+
+1. Blood v0.0.23 是 pre-alpha，官方明确在 1.0 前不保证兼容；`pkg/tls`/crypto 未经审计。最终发布说明必须如实披露，必要时用平台成熟 TLS 后端隔离。
+2. Blood Windows x64 支持仍为 experimental；Windows/macOS 安装包必须用真实 Runner 验证，不能仅按交叉编译成功声称通过。
+3. Linux 原生 UI 需要 Vulkan/wgpu-native v29 与 Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig 开发包。

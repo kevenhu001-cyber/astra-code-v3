@@ -1,0 +1,298 @@
+namespace core
+
+pub fn anthropic_endpoint(base_url: str) -> str {
+    if base_url.ends_with("/v1") || base_url.ends_with("/v1/") {
+        join_url(base_url, "messages")
+    } else {
+        join_url(base_url, "v1/messages")
+    }
+}
+
+pub fn anthropic_message_json(m: ChatMessage) -> std.json.Value {
+    let o = jobject()
+    if m.role == "tool" {
+        jput_str(mut o, "role", "user")
+        let blocks = std.buf.new<std.json.Value>()
+        let block = jobject()
+        jput_str(mut block, "type", "tool_result")
+        jput_str(mut block, "tool_use_id", m.tool_call_id)
+        jput_str(mut block, "content", m.content)
+        std.buf.push(mut blocks, jdone(move block))
+        jput_value(mut o, "content", jlist(move blocks))
+        return jdone(move o)
+    }
+    jput_str(mut o, "role", if m.role == "assistant" { "assistant" } else { "user" })
+    if m.role == "assistant" && m.tool_calls.len() > 0u64 {
+        let blocks = std.buf.new<std.json.Value>()
+        if !m.content.is_empty() {
+            let text = jobject()
+            jput_str(mut text, "type", "text")
+            jput_str(mut text, "text", m.content)
+            std.buf.push(mut blocks, jdone(move text))
+        }
+        for call in m.tool_calls {
+            let block = jobject()
+            jput_str(mut block, "type", "tool_use")
+            jput_str(mut block, "id", call.id)
+            jput_str(mut block, "name", call.name)
+            jput_value(mut block, "input", json_or_empty_object(call.arguments_json))
+            std.buf.push(mut blocks, jdone(move block))
+        }
+        jput_value(mut o, "content", jlist(move blocks))
+    } else {
+        jput_str(mut o, "content", m.content)
+    }
+    jdone(move o)
+}
+
+pub fn anthropic_tool_json(t: ToolSpec) -> std.json.Value {
+    let o = jobject()
+    jput_str(mut o, "name", t.name)
+    jput_str(mut o, "description", t.description)
+    jput_value(mut o, "input_schema", json_or_empty_object(t.parameters_json))
+    jdone(move o)
+}
+
+pub fn anthropic_request_json(request: CompletionRequest) -> str {
+    let messages = std.buf.new<std.json.Value>()
+    for m in request.messages {
+        if m.role != "system" {
+            std.buf.push(mut messages, anthropic_message_json(m))
+        }
+    }
+    let root = jobject()
+    jput_str(mut root, "model", request.model)
+    jput_value(mut root, "messages", jlist(move messages))
+    if !request.system_prompt.is_empty() {
+        jput_str(mut root, "system", request.system_prompt)
+    }
+    if request.tools.len() > 0u64 {
+        let tools = std.buf.new<std.json.Value>()
+        for t in request.tools {
+            std.buf.push(mut tools, anthropic_tool_json(t))
+        }
+        jput_value(mut root, "tools", jlist(move tools))
+    }
+    jput_u64(mut root, "max_tokens", request.max_output_tokens)
+    jput_bool(mut root, "stream", request.stream)
+    if request.temperature is .Some(t) {
+        jput_value(mut root, "temperature", jf64(t))
+    }
+    jencode(jdone(move root))
+}
+
+pub fn anthropic_http_request(base_url: str, api_key: str, body: str) -> http.ClientRequest fails { ProviderError } {
+    let req = http.ClientRequest.post(anthropic_endpoint(base_url)).with_json_body(body)
+    let req = req.with_header("anthropic-version", "2023-06-01") catch {
+        _ => fail provider_error("could not construct Anthropic version header"),
+    }
+    let req = if api_key.is_empty() {
+        req
+    } else {
+        req.with_header("x-api-key", api_key) catch {
+            _ => fail provider_error("provider API key cannot be used in an x-api-key header"),
+        }
+    }
+    req.with_timeout(http.ClientTimeout.streaming())
+}
+
+pub fn anthropic_usage(v: view std.json.Value) -> Usage {
+    Usage {
+        input_tokens: if v.get_view("input_tokens") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 },
+        output_tokens: if v.get_view("output_tokens") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 },
+    }
+}
+
+pub fn parse_anthropic_final(v: std.json.Value) -> CompletionResult fails { ProviderError } {
+    let content = ""
+    let calls: Vec<ToolCall> = []
+    if v.get_view("content") is .Some(blocks) {
+        for i in 0..blocks.len() {
+            if blocks.at_view(i) is .Some(block) {
+                let kind = value_str_at(block, "type") ?? ""
+                if kind == "text" {
+                    content.push(value_str_at(block, "text") ?? "")
+                } else if kind == "tool_use" {
+                    let input = if block.get_view("input") is .Some(x) { x.encode() } else { "{}" }
+                    calls.push(ToolCall {
+                        id: value_str_at(block, "id") ?? "",
+                        name: value_str_at(block, "name") ?? "",
+                        arguments_json: input,
+                    })
+                }
+            }
+        }
+    } else {
+        fail provider_error("Anthropic response did not contain a content array")
+    }
+    let usage = if v.get_view("usage") is .Some(u) { anthropic_usage(u) } else { Usage {} }
+    CompletionResult {
+        message: ChatMessage.assistant(content, calls),
+        usage,
+        finish_reason: value_str_at(v, "stop_reason") ?? "",
+        raw_model: value_str_at(v, "model") ?? "",
+    }
+}
+
+fn ensure_draft(mut drafts: Vec<ToolCallDraft>, index: u64) {
+    if index <= 256u64 {
+        while drafts.len() <= index {
+            drafts.push(ToolCallDraft {})
+        }
+    }
+}
+
+fn apply_anthropic_event(
+    root: view std.json.Value,
+    sink: std.sync.Sink<AgentEvent>,
+    mut content: str,
+    mut reasoning: str,
+    mut drafts: Vec<ToolCallDraft>,
+    mut usage: Usage,
+    mut finish_reason: str,
+) {
+    let kind = value_str_at(root, "type") ?? ""
+    if kind == "message_start" {
+        if root.get_view("message") is .Some(message) {
+            if message.get_view("usage") is .Some(u) {
+                let parsed = anthropic_usage(u)
+                usage.input_tokens = parsed.input_tokens
+                usage.output_tokens = parsed.output_tokens
+            }
+        }
+    } else if kind == "content_block_start" {
+        let index = if root.get_view("index") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 }
+        if root.get_view("content_block") is .Some(block) {
+            if (value_str_at(block, "type") ?? "") == "tool_use" {
+                ensure_draft(mut drafts, index)
+                if index <= 256u64 {
+                    drafts[index].id = value_str_at(block, "id") ?? ""
+                    drafts[index].name = value_str_at(block, "name") ?? ""
+                }
+            }
+        }
+    } else if kind == "content_block_delta" {
+        let index = if root.get_view("index") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 }
+        if root.get_view("delta") is .Some(delta) {
+            let delta_kind = value_str_at(delta, "type") ?? ""
+            if delta_kind == "text_delta" {
+                let part = value_str_at(delta, "text") ?? ""
+                if !part.is_empty() {
+                    content.push(part)
+                    emit_agent_event(sink, AgentEvent.TextDelta { text: part.clone() })
+                }
+            } else if delta_kind == "thinking_delta" {
+                let part = value_str_at(delta, "thinking") ?? ""
+                if !part.is_empty() {
+                    reasoning.push(part)
+                    emit_agent_event(sink, AgentEvent.ReasoningDelta { text: part.clone() })
+                }
+            } else if delta_kind == "input_json_delta" {
+                ensure_draft(mut drafts, index)
+                if index <= 256u64 {
+                    drafts[index].arguments_json.push(value_str_at(delta, "partial_json") ?? "")
+                }
+            }
+        }
+    } else if kind == "message_delta" {
+        if root.get_view("delta") is .Some(delta) {
+            if value_str_at(delta, "stop_reason") is .Some(stop) {
+                finish_reason = stop
+            }
+        }
+        if root.get_view("usage") is .Some(u) {
+            usage.output_tokens = if u.get_view("output_tokens") is .Some(x) { x.as_u64() ?? usage.output_tokens } else { usage.output_tokens }
+        }
+    }
+}
+
+fn parse_anthropic_sse_stream(mut body: http.BodyHandle, sink: std.sync.Sink<AgentEvent>) -> CompletionResult needs { http.Client } fails { ProviderError } {
+    let parser = http.SseParser.new()
+    let content = ""
+    let reasoning = ""
+    let drafts: Vec<ToolCallDraft> = []
+    let usage = Usage {}
+    let finish_reason = ""
+    loop {
+        let chunk = http.Client.read_body(mut body, 16384u64) catch {
+            err => fail http_error(err),
+        }
+        let at = 0u64
+        loop {
+            let next = parser.step(chunk.data.view_of(), mut at) catch {
+                http.BadReply { .. } => fail provider_error("provider returned malformed SSE"),
+            }
+            if next is .None { break }
+            let .Some(ev) = next else { break }
+            if !ev.data.is_empty() {
+                let parsed = std.json.Value.parse(ev.data) catch {
+                    std.json.Bad { .. } => fail provider_error("provider returned malformed JSON in SSE stream"),
+                }
+                apply_anthropic_event(parsed, sink, mut content, mut reasoning, mut drafts, mut usage, mut finish_reason)
+            }
+        }
+        if chunk.done { break }
+    }
+    if content.is_empty() && drafts.len() == 0u64 {
+        fail provider_error("provider stream ended without a completion")
+    }
+    CompletionResult {
+        message: ChatMessage.assistant(content, draft_tool_calls(drafts)),
+        usage,
+        finish_reason,
+    }
+}
+
+pub layer AnthropicProvider(provider: ProviderConfig, api_key: str): ModelProvider needs { http.Client } {
+    fn complete(request: CompletionRequest, sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let body_json = anthropic_request_json(request)
+        let wire = anthropic_http_request(provider.base_url, api_key, body_json)?
+        let opened = http.Client.open(wire) catch {
+            err => fail http_error(err),
+        }
+        let (status, headers, body) = opened.into_parts()
+        defer http.Client.close_body_quiet(move body)
+        if status < 200u16 || status >= 300u16 {
+            let text = read_body_text(mut body, 65536u64)?
+            fail ProviderError {
+                message: parse_openai_error_body(text),
+                status,
+                retryable: status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16,
+            }
+        }
+        let content_type = headers.get("content-type") ?? ""
+        if content_type.contains("text/event-stream") {
+            parse_anthropic_sse_stream(mut body, sink)?
+        } else {
+            let text = read_body_text(mut body, 8u64 * 1024u64 * 1024u64)?
+            let parsed = std.json.Value.parse(text) catch {
+                std.json.Bad { .. } => fail provider_error("provider returned malformed JSON"),
+            }
+            parse_anthropic_final(parsed)?
+        }
+    }
+}
+
+test "anthropic request json uses system and tool schema" {
+    let request = CompletionRequest {
+        model: "claude-test",
+        system_prompt: "sys",
+        messages: [ChatMessage.user("hello")],
+        tools: [tool_spec("read_file", "read", "{\"type\":\"object\"}")],
+        stream: true,
+    }
+    let parsed = std.json.Value.parse(anthropic_request_json(request))?
+    assert value_str_at(parsed, "model") == .Some("claude-test")
+    assert value_str_at(parsed, "system") == .Some("sys")
+    assert parsed.get_view("tools") is .Some(_)
+}
+
+test "anthropic final parser extracts text and tool use" {
+    let text = "{\"model\":\"claude\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":{\"path\":\"a\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}"
+    let parsed = std.json.Value.parse(text)?
+    let result = parse_anthropic_final(parsed)?
+    assert result.message.content == "hi"
+    assert result.message.tool_calls.len() == 1u64
+    assert result.message.tool_calls[0].arguments_json.contains("\"path\":\"a\"")
+    assert result.usage.input_tokens == 7u64
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "tuiapp"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    entry: "tuiapp.main"
+}

@@ -1,0 +1,279 @@
+namespace core
+
+fn tool_error(message: str, tool: str = "", denied: bool = false, retryable: bool = false) -> ToolError {
+    ToolError { message: message.clone(), tool: tool.clone(), denied, retryable }
+}
+
+fn parse_tool_args(call: ToolCall) -> std.json.Value fails { ToolError } {
+    std.json.Value.parse(call.arguments_json) catch {
+        std.json.Bad { .. } => fail tool_error("tool arguments are not valid JSON", call.name),
+    }
+}
+
+fn required_arg(v: view std.json.Value, key: str, tool: str) -> str fails { ToolError } {
+    if value_str_at(v, key) is .Some(s) {
+        s
+    } else {
+        fail tool_error("missing required string argument: $key", tool)
+    }
+}
+
+fn optional_arg(v: view std.json.Value, key: str) -> str {
+    value_str_at(v, key) ?? ""
+}
+
+fn optional_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? fallback } else { fallback }
+}
+
+fn workspace_path(workspace: str, path: str, tool: str) -> str fails { ToolError } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.normalize_in(flavor, workspace)
+    let raw = if std.path.is_abs_in(flavor, path) { path } else { std.path.join_in(flavor, root, path) }
+    let full = std.path.normalize_in(flavor, raw)
+    if full == root || std.path.is_under_in(flavor, full, root) {
+        full
+    } else {
+        fail tool_error("path escapes the workspace: $path", tool, true)
+    }
+}
+
+fn io_tool_error(tool: str, path: str) -> ToolError {
+    tool_error("I/O error for $path", tool)
+}
+
+fn read_file_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = workspace_path(workspace, required_arg(args, "path", "read_file")?, "read_file")?
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail io_tool_error("read_file", path),
+        std.Malformed { .. } => fail tool_error("file is not valid UTF-8: $path", "read_file"),
+    }
+    let max_chars = optional_u64(args, "max_chars", 200000u64)
+    if text.len() > max_chars {
+        "${text[0u64..max_chars]}\n...[truncated]"
+    } else {
+        text
+    }
+}
+
+fn write_file_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = workspace_path(workspace, required_arg(args, "path", "write_file")?, "write_file")?
+    let content = required_arg(args, "content", "write_file")?
+    if optional_arg(args, "create_dirs") == "true" {
+        let parent = std.path.parent_in(std.path.host_flavor(), path) catch {
+            std.NotFound { .. } => "",
+        }
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { _ => () }
+        }
+    }
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => fail io_tool_error("write_file", path),
+    }
+    "{\"ok\":true,\"path\":${json_quote(path)}}"
+}
+
+fn replace_in_file_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = workspace_path(workspace, required_arg(args, "path", "replace_in_file")?, "replace_in_file")?
+    let old = required_arg(args, "old", "replace_in_file")?
+    let new = required_arg(args, "new", "replace_in_file")?
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail io_tool_error("replace_in_file", path),
+        std.Malformed { .. } => fail tool_error("file is not valid UTF-8: $path", "replace_in_file"),
+    }
+    if !text.contains(old) {
+        fail tool_error("old text was not found in $path", "replace_in_file")
+    }
+    let expected = optional_u64(args, "occurrences", 1u64)
+    if expected == 1u64 {
+        let first = text.find(old) ?? 0u64
+        if (text.rfind(old) ?? 0u64) != first {
+            fail tool_error("old text occurs more than once; pass more context or occurrences", "replace_in_file")
+        }
+    }
+    let updated = std.text.replace(text, old, new)
+    std.sys.write_text(path, updated) catch {
+        std.sys.IoError { .. } => fail io_tool_error("replace_in_file", path),
+    }
+    "{\"ok\":true,\"path\":${json_quote(path)}}"
+}
+
+fn list_dir_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path_arg = optional_arg(args, "path")
+    let path = workspace_path(workspace, if path_arg.is_empty() { "." } else { path_arg }, "list_dir")?
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => fail io_tool_error("list_dir", path),
+    }
+    let items = std.buf.new<std.json.Value>()
+    for e in entries {
+        let o = jobject()
+        jput_str(mut o, "name", e.name)
+        jput_str(mut o, "kind", if e.kind == std.sys.FileKind.Dir { "dir" } else if e.kind == std.sys.FileKind.File { "file" } else if e.kind == std.sys.FileKind.Symlink { "symlink" } else { "other" })
+        jput_bool(mut o, "hidden", e.hidden)
+        std.buf.push(mut items, jdone(move o))
+    }
+    jencode(jlist(move items))
+}
+
+fn search_dir_recursive(
+    path: str,
+    needle: str,
+    depth: u64,
+    mut out: Vec<str>,
+    mut visited: u64,
+) needs { std.sys.Fs } {
+    if depth > 8u64 || out.len() >= 200u64 || visited >= 2000u64 { return }
+    let entries = std.sys.Fs.list(path) catch { _ => return }
+    for e in entries {
+        if out.len() >= 200u64 || visited >= 2000u64 { return }
+        if e.name == ".git" || e.name == "target" || e.name == "node_modules" { continue }
+        visited += 1u64
+        let child = std.path.join_in(std.path.host_flavor(), path, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            search_dir_recursive(child, needle, depth + 1u64, mut out, mut visited)
+        } else if e.kind == std.sys.FileKind.File {
+            let text = std.sys.Fs.read_text(child) catch { _ => continue }
+            if text.contains(needle) {
+                out.push(child)
+            }
+        }
+    }
+}
+
+fn search_files_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let needle = required_arg(args, "text", "search_files")?
+    let path_arg = optional_arg(args, "path")
+    let root = workspace_path(workspace, if path_arg.is_empty() { "." } else { path_arg }, "search_files")?
+    let out: Vec<str> = []
+    let visited = 0u64
+    search_dir_recursive(root, needle, 0u64, mut out, mut visited)
+    let items = std.buf.new<std.json.Value>()
+    for path in out {
+        std.buf.push(mut items, jstr(path))
+    }
+    jencode(jlist(move items))
+}
+
+fn shell_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Process } fails { ToolError } {
+    let command = required_arg(args, "command", "shell")?
+    let timeout_ms = optional_u64(args, "timeout_ms", 120000u64)
+    let cmd = if std.os.target_os() == 2u8 {
+        std.sys.Command.win_shell("cmd.exe", command)
+    } else {
+        let c = std.sys.command("/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, command)
+        c
+    }
+    cmd.cwd = workspace.clone()
+    cmd.timeout_ns = timeout_ms * 1000000u64
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail tool_error("failed to start shell command", "shell", false, true),
+    }
+    let code = match out.status {
+        .Code(code) => code.to_i64(),
+        .Signal { number } => -(number.to_i64()),
+        .Unknown => -1i64,
+    }
+    let o = jobject()
+    jput_str(mut o, "stdout", out.stdout)
+    jput_str(mut o, "stderr", out.stderr)
+    jput_bool(mut o, "timed_out", out.timed_out)
+    jput_u64(mut o, "elapsed_ms", out.elapsed_ms)
+    jput_value(mut o, "exit_code", ji64(code))
+    jencode(jdone(move o))
+}
+
+fn git_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Process } fails { ToolError } {
+    if args.get_view("args") is .Some(list) {
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, workspace)
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) {
+                if v.as_str() is .Some(word) {
+                    std.sys.arg(mut cmd, word)
+                }
+            }
+        }
+        cmd.timeout_ns = 120u64 * 1000000000u64
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail tool_error("failed to start git", "git", false, true),
+        }
+        let code = match out.status {
+            .Code(code) => code.to_i64(),
+            .Signal { number } => -(number.to_i64()),
+            .Unknown => -1i64,
+        }
+        let o = jobject()
+        jput_str(mut o, "stdout", out.stdout)
+        jput_str(mut o, "stderr", out.stderr)
+        jput_value(mut o, "exit_code", ji64(code))
+        jencode(jdone(move o))
+    } else {
+        fail tool_error("missing required array argument: args", "git")
+    }
+}
+
+pub layer HostTools: ToolExecutor needs { std.sys.Fs, std.sys.Process } {
+    fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
+        let args = parse_tool_args(call)?
+        if call.name == "read_file" {
+            read_file_tool(args, workspace)?
+        } else if call.name == "write_file" {
+            write_file_tool(args, workspace)?
+        } else if call.name == "replace_in_file" {
+            replace_in_file_tool(args, workspace)?
+        } else if call.name == "list_dir" {
+            list_dir_tool(args, workspace)?
+        } else if call.name == "search_files" {
+            search_files_tool(args, workspace)?
+        } else if call.name == "shell" {
+            shell_tool(args, workspace)?
+        } else if call.name == "git" {
+            git_tool(args, workspace)?
+        } else {
+            fail tool_error("unknown tool: ${call.name}", call.name)
+        }
+    }
+}
+
+pub fn tool_spec(name: str, description: str, parameters_json: str) -> ToolSpec {
+    ToolSpec { name: name.clone(), description: description.clone(), parameters_json: parameters_json.clone() }
+}
+
+pub fn host_tool_specs() -> Vec<ToolSpec> {
+    [
+        tool_spec("read_file", "Read a UTF-8 file inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"path\"]}"),
+        tool_spec("write_file", "Write a UTF-8 file inside the workspace, replacing existing content.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"create_dirs\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}"),
+        tool_spec("replace_in_file", "Replace exact text in a UTF-8 file inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"occurrences\":{\"type\":\"integer\"}},\"required\":[\"path\",\"old\",\"new\"]}"),
+        tool_spec("list_dir", "List files and directories inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}"),
+        tool_spec("search_files", "Recursively find workspace files containing exact text. Skips .git, target and node_modules.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"text\"]}"),
+        tool_spec("shell", "Run a shell command in the workspace and capture stdout, stderr and exit status.", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}"),
+        tool_spec("git", "Run git in the workspace with an argument vector.", "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"args\"]}"),
+    ]
+}
+
+test "workspace paths cannot escape root" {
+    let flavor = std.path.host_flavor()
+    let root = if std.os.target_os() == 2u8 { "C:\\repo" } else { "/repo" }
+    assert workspace_path(root, "src/main.blood", "test")? == std.path.join_in(flavor, root, "src/main.blood")
+    let escaped = try { let _ = workspace_path(root, "../outside", "test")?; false } catch { ToolError { .. } => true }
+    assert escaped
+}
+
+test "host tools read write replace list and search" {
+    provide { std.sys.MemFs } {
+        let root = "/repo"
+        std.sys.Fs.make_dir_all(root)?
+        let write_args = std.json.Value.parse("{\"path\":\"a.txt\",\"content\":\"hello world\"}")?
+        assert write_file_tool(write_args, root)?.contains("\"ok\":true")
+        let read_args = std.json.Value.parse("{\"path\":\"a.txt\"}")?
+        assert read_file_tool(read_args, root)? == "hello world"
+        let replace_args = std.json.Value.parse("{\"path\":\"a.txt\",\"old\":\"world\",\"new\":\"astra\"}")?
+        assert replace_in_file_tool(replace_args, root)?.contains("\"ok\":true")
+        assert read_file_tool(read_args, root)? == "hello astra"
+        assert list_dir_tool(std.json.Value.parse("{}")?, root)?.contains("a.txt")
+        assert search_files_tool(std.json.Value.parse("{\"text\":\"astra\"}")?, root)?.contains("a.txt")
+    }
+}

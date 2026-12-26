@@ -1,0 +1,1 @@
+tokens: input=32 output=10

@@ -1,0 +1,50 @@
+# Astracode 2.0 持续开发进度
+
+## 2026-12-27
+
+- 建立独立 Blood workspace：`core`、`cli`、`desktop`、`tuiapp`，固定 toolchain `0.0.23`。
+- 完成核心类型、JSON helper、配置/会话持久化、OpenAI-compatible provider、Agent loop、权限策略、宿主文件/shell/git 工具。
+- `blood test core`：12/12 通过。
+- `blood check cli`：通过；`blood build cli.main` 成功。
+- Linux smoke test 通过：`version --json`、`doctor`、管道输入 `configure`、`models`、`sessions`。
+- 当前 CLI 会真实调用 OpenAI-compatible API；尚无 API key，因此真实模型 E2E 未执行。
+- 当前限制：CLI 事件在任务完成后重放，不是实时流式输出；Anthropic/Gemini、TUI、桌面、MCP、LSP、PTY、并行工具、压缩、恢复、打包未完成。
+
+下一步：实时 CLI 事件渲染、Anthropic/Gemini 适配器、交互式权限审批、TUI 原型与桌面 UI 原型。
+
+### 本地协议集成验证（2026-12-27）
+
+- 使用 `scripts/mock_openai.py` 作为 OpenAI-compatible SSE 测试服务器（仅测试设施，不是产品功能），CLI 真实执行两轮 Agent：第一轮流式 tool_call，第二轮流式文本。
+- 结果：exit code 0；`write_file` 真实写入 `hello from integration`；输出含 `[tool] write_file` 与 `hello done`；token 汇总 `input=30 output=9`；会话 JSON 已持久化。
+- 证据保存在 `evidence/cli-integration/`。
+- 注意：这是协议级集成测试，不替代真实商业模型 API 验收。
+
+
+### Anthropic 协议集成验证（2026-12-27）
+
+- 新增 Anthropic Messages adapter：请求序列化、system/tools、tool_result/tool_use 历史转换、SSE text_delta/input_json_delta/thinking_delta、usage/stop_reason。
+- `scripts/mock_anthropic.py` 本地协议测试：exit code 0，`write_file` 真实写入 `hello from anthropic`，实时输出 `anthropic done`，token 汇总 `input=32 output=10`。
+- 证据在 `evidence/cli-integration-anthropic/`。仍未使用真实 Anthropic API key 验收。
+
+
+### Gemini 协议集成验证（2026-12-27）
+
+- 新增 Gemini adapter：contents/parts、systemInstruction、functionDeclarations、functionCall/functionResponse、SSE streamGenerateContent、usageMetadata。
+- `scripts/mock_gemini.py` 本地协议测试：exit code 0，`write_file` 真实写入 `hello from gemini`，实时输出 `gemini done`，token 汇总 `input=34 output=9`。
+- 证据在 `evidence/cli-integration-gemini/`。仍未使用真实 Gemini API key 验收。
+
+
+### CLI 交互式权限审批验证（2026-12-27）
+
+- 新增 `InteractivePermissions`：写/shell/git 默认询问，支持 once、session、deny；session 选择在当前进程内记忆工具名。
+- 通过管道输入 `y` 驱动真实 CLI + OpenAI-compatible 协议服务器：审批提示出现，授权后文件真实写入，流程 exit code 0。
+- 证据在 `evidence/cli-permission/`。
+
+
+### Blood 原生桌面端到端验证（2026-12-27）
+
+- 安装 Linux UI 依赖与 wgpu-native v29.0.1.1；`desktop.main` 原生编译成功（非 Electron/WebView）。
+- 桌面 UI 已实现并实际渲染：侧边栏、项目/会话列表、对话工作区、输入框、模型选择、主题切换。
+- 使用 OpenAI-compatible 本地协议服务器，在 Linux GUI 中真实输入 `write hello` 并点击 Send；共享核心 Agent 执行 `write_file`，工作区文件内容为 `hello from integration`，UI 显示 `Astracode: hello done` 与 token 汇总。
+- 证据：`evidence/desktop-first-ui.png`、`evidence/desktop-composer.png`、`evidence/desktop-agent-run.png`。
+- 当前桌面限制：Agent 同步执行会阻塞 UI；没有实时增量渲染；权限策略是桌面 auto（允许写/git、shell 仍需审批但尚无 GUI 审批面板）；视觉仍需多轮打磨。

@@ -1,0 +1,254 @@
+namespace core
+
+pub fn gemini_endpoint(base_url: str, model: str, stream: bool) -> str {
+    if stream {
+        join_url(base_url, "models/$model:streamGenerateContent?alt=sse")
+    } else {
+        join_url(base_url, "models/$model:generateContent")
+    }
+}
+
+pub fn gemini_message_json(m: ChatMessage) -> std.json.Value {
+    let parts = std.buf.new<std.json.Value>()
+    let o = jobject()
+    if m.role == "tool" {
+        jput_str(mut o, "role", "user")
+        let response = jobject()
+        jput_str(mut response, "result", m.content)
+        let part = jobject()
+        let function_response = jobject()
+        jput_str(mut function_response, "name", m.name)
+        jput_value(mut function_response, "response", jdone(move response))
+        jput_value(mut part, "functionResponse", jdone(move function_response))
+        std.buf.push(mut parts, jdone(move part))
+    } else {
+        jput_str(mut o, "role", if m.role == "assistant" { "model" } else { "user" })
+        if !m.content.is_empty() {
+            let part = jobject()
+            jput_str(mut part, "text", m.content)
+            std.buf.push(mut parts, jdone(move part))
+        }
+        for call in m.tool_calls {
+            let part = jobject()
+            let function_call = jobject()
+            jput_str(mut function_call, "name", call.name)
+            jput_value(mut function_call, "args", json_or_empty_object(call.arguments_json))
+            jput_value(mut part, "functionCall", jdone(move function_call))
+            std.buf.push(mut parts, jdone(move part))
+        }
+    }
+    jput_value(mut o, "parts", jlist(move parts))
+    jdone(move o)
+}
+
+pub fn gemini_tool_json(t: ToolSpec) -> std.json.Value {
+    let decl = jobject()
+    jput_str(mut decl, "name", t.name)
+    jput_str(mut decl, "description", t.description)
+    jput_value(mut decl, "parametersJsonSchema", json_or_empty_object(t.parameters_json))
+    let decls = std.buf.new<std.json.Value>()
+    std.buf.push(mut decls, jdone(move decl))
+    let o = jobject()
+    jput_value(mut o, "functionDeclarations", jlist(move decls))
+    jdone(move o)
+}
+
+pub fn gemini_request_json(request: CompletionRequest) -> str {
+    let contents = std.buf.new<std.json.Value>()
+    for m in request.messages {
+        if m.role != "system" {
+            std.buf.push(mut contents, gemini_message_json(m))
+        }
+    }
+    let root = jobject()
+    jput_value(mut root, "contents", jlist(move contents))
+    if !request.system_prompt.is_empty() {
+        let parts = std.buf.new<std.json.Value>()
+        let part = jobject()
+        jput_str(mut part, "text", request.system_prompt)
+        std.buf.push(mut parts, jdone(move part))
+        let system = jobject()
+        jput_value(mut system, "parts", jlist(move parts))
+        jput_value(mut root, "systemInstruction", jdone(move system))
+    }
+    if request.tools.len() > 0u64 {
+        let tools = std.buf.new<std.json.Value>()
+        for t in request.tools {
+            std.buf.push(mut tools, gemini_tool_json(t))
+        }
+        jput_value(mut root, "tools", jlist(move tools))
+    }
+    let generation = jobject()
+    jput_u64(mut generation, "maxOutputTokens", request.max_output_tokens)
+    if request.temperature is .Some(t) {
+        jput_value(mut generation, "temperature", jf64(t))
+    }
+    jput_value(mut root, "generationConfig", jdone(move generation))
+    jencode(jdone(move root))
+}
+
+pub fn gemini_http_request(base_url: str, model: str, api_key: str, body: str) -> http.ClientRequest fails { ProviderError } {
+    let req = http.ClientRequest.post(gemini_endpoint(base_url, model, true)).with_json_body(body)
+    let req = if api_key.is_empty() {
+        req
+    } else {
+        req.with_header("x-goog-api-key", api_key) catch {
+            _ => fail provider_error("provider API key cannot be used in an x-goog-api-key header"),
+        }
+    }
+    req.with_timeout(http.ClientTimeout.streaming())
+}
+
+pub fn gemini_usage(v: view std.json.Value) -> Usage {
+    if v.get_view("usageMetadata") is .Some(u) {
+        Usage {
+            input_tokens: if u.get_view("promptTokenCount") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 },
+            output_tokens: if u.get_view("candidatesTokenCount") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 },
+            cached_input_tokens: if u.get_view("cachedContentTokenCount") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 },
+        }
+    } else {
+        Usage {}
+    }
+}
+
+pub struct GeminiParseState {
+    pub content: str = "",
+    pub calls: Vec<ToolCall> = [],
+    pub usage: Usage = Usage {},
+    pub finish_reason: str = "",
+}
+
+pub fn apply_gemini_chunk(v: view std.json.Value, mut state: GeminiParseState, sink: std.sync.Sink<AgentEvent>) {
+    if v.get_view("usageMetadata") is .Some(_) {
+        state.usage = gemini_usage(v)
+    }
+    if v.get_view("candidates") is .Some(candidates) {
+        if candidates.at_view(0u64) is .Some(candidate) {
+            if value_str_at(candidate, "finishReason") is .Some(f) {
+                state.finish_reason = f
+            }
+            if candidate.get_view("content") is .Some(content) {
+                if content.get_view("parts") is .Some(parts) {
+                    for i in 0..parts.len() {
+                        if parts.at_view(i) is .Some(part) {
+                            if value_str_at(part, "text") is .Some(text) {
+                                state.content.push(text)
+                                if !text.is_empty() {
+                                    emit_agent_event(sink, AgentEvent.TextDelta { text: text.clone() })
+                                }
+                            }
+                            if part.get_view("functionCall") is .Some(call) {
+                                let args = if call.get_view("args") is .Some(x) { x.encode() } else { "{}" }
+                                state.calls.push(ToolCall {
+                                    id: "gemini-call-${state.calls.len()}",
+                                    name: value_str_at(call, "name") ?? "",
+                                    arguments_json: args,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_gemini_final(v: std.json.Value) -> CompletionResult fails { ProviderError } {
+    let state = GeminiParseState {}
+    let ch = std.sync.Channel.unbounded<AgentEvent>()
+    let sink = ch.sink()
+    apply_gemini_chunk(v, mut state, sink)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close(ch)
+    let _ = std.sync.Channel.into_vec(move ch)
+    if state.content.is_empty() && state.calls.len() == 0u64 {
+        fail provider_error("Gemini response did not contain text or function calls")
+    }
+    CompletionResult {
+        message: ChatMessage.assistant(state.content, state.calls),
+        usage: state.usage,
+        finish_reason: state.finish_reason,
+    }
+}
+
+fn parse_gemini_sse_stream(mut body: http.BodyHandle, sink: std.sync.Sink<AgentEvent>) -> CompletionResult needs { http.Client } fails { ProviderError } {
+    let parser = http.SseParser.new()
+    let state = GeminiParseState {}
+    loop {
+        let chunk = http.Client.read_body(mut body, 16384u64) catch {
+            err => fail http_error(err),
+        }
+        let at = 0u64
+        loop {
+            let next = parser.step(chunk.data.view_of(), mut at) catch {
+                http.BadReply { .. } => fail provider_error("provider returned malformed SSE"),
+            }
+            if next is .None { break }
+            let .Some(ev) = next else { break }
+            if !ev.data.is_empty() {
+                let parsed = std.json.Value.parse(ev.data) catch {
+                    std.json.Bad { .. } => fail provider_error("provider returned malformed JSON in SSE stream"),
+                }
+                apply_gemini_chunk(parsed, mut state, sink)
+            }
+        }
+        if chunk.done { break }
+    }
+    if state.content.is_empty() && state.calls.len() == 0u64 {
+        fail provider_error("provider stream ended without a completion")
+    }
+    CompletionResult {
+        message: ChatMessage.assistant(state.content, state.calls),
+        usage: state.usage,
+        finish_reason: state.finish_reason,
+    }
+}
+
+pub layer GeminiProvider(provider: ProviderConfig, api_key: str): ModelProvider needs { http.Client } {
+    fn complete(request: CompletionRequest, sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let body_json = gemini_request_json(request)
+        let wire = gemini_http_request(provider.base_url, request.model, api_key, body_json)?
+        let opened = http.Client.open(wire) catch {
+            err => fail http_error(err),
+        }
+        let (status, headers, body) = opened.into_parts()
+        defer http.Client.close_body_quiet(move body)
+        if status < 200u16 || status >= 300u16 {
+            let text = read_body_text(mut body, 65536u64)?
+            fail ProviderError {
+                message: parse_openai_error_body(text),
+                status,
+                retryable: status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16,
+            }
+        }
+        let content_type = headers.get("content-type") ?? ""
+        if content_type.contains("text/event-stream") {
+            parse_gemini_sse_stream(mut body, sink)?
+        } else {
+            let text = read_body_text(mut body, 8u64 * 1024u64 * 1024u64)?
+            let parsed = std.json.Value.parse(text) catch {
+                std.json.Bad { .. } => fail provider_error("provider returned malformed JSON"),
+            }
+            parse_gemini_final(parsed)?
+        }
+    }
+}
+
+test "gemini request and final parser" {
+    let request = CompletionRequest {
+        model: "gemini-test",
+        system_prompt: "sys",
+        messages: [ChatMessage.user("hello")],
+        tools: [tool_spec("read_file", "read", "{\"type\":\"object\"}")],
+    }
+    let parsed = std.json.Value.parse(gemini_request_json(request))?
+    assert parsed.get_view("contents") is .Some(_)
+    assert parsed.get_view("systemInstruction") is .Some(_)
+    assert parsed.get_view("tools") is .Some(_)
+
+    let response = std.json.Value.parse("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":3}}")?
+    let result = parse_gemini_final(response)?
+    assert result.message.content == "hi"
+    assert result.message.tool_calls.len() == 1u64
+    assert result.usage.input_tokens == 9u64
+}

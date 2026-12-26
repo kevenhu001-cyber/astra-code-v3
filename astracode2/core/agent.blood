@@ -1,0 +1,183 @@
+namespace core
+
+pub struct AgentRunResult {
+    pub messages: Vec<ChatMessage>,
+    pub usage: Usage = Usage {},
+    pub finish_reason: str = "",
+    pub turns: u64 = 0,
+}
+
+fn tool_denied_message(reason: str) -> str {
+    if reason.is_empty() {
+        "permission denied".clone()
+    } else {
+        "permission denied: $reason"
+    }
+}
+
+/// Runs the shared autonomous agent loop. The concrete model, host tools and
+/// permission UX are supplied as effects by desktop, CLI, TUI or tests.
+pub fn run_agent(
+    workspace: str,
+    model: str,
+    move messages: Vec<ChatMessage>,
+    options: AgentRunOptions,
+    sink: std.sync.Sink<AgentEvent>,
+) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
+    let total_usage = Usage {}
+    let final_finish = ""
+    let turn: u64 = 0u64
+    loop {
+        if turn >= options.max_turns.to_u64() {
+            emit_agent_event(sink, AgentEvent.Error { message: "maximum agent turns reached".clone() })
+            fail AgentError.Invalid { message: "maximum agent turns reached".clone() }
+        }
+        turn += 1u64
+        emit_agent_event(sink, AgentEvent.TurnStarted { turn })
+        let request = CompletionRequest {
+            model: model.clone(),
+            system_prompt: options.system_prompt.clone(),
+            messages: messages.clone(),
+            tools: options.tools.clone(),
+            max_output_tokens: options.max_output_tokens,
+            temperature: options.temperature,
+            reasoning_effort: options.reasoning_effort.clone(),
+            stream: true,
+        }
+        let result = ModelProvider.complete(request, sink) catch {
+            err => {
+                emit_agent_event(sink, AgentEvent.Error { message: err.message.clone() })
+                fail AgentError.Provider { error: err.clone() }
+            },
+        }
+        total_usage = Usage.add(total_usage, result.usage)
+        emit_agent_event(sink, AgentEvent.UsageUpdated { usage: total_usage.clone() })
+        final_finish = result.finish_reason.clone()
+        let assistant = result.message.clone()
+        messages.push(assistant.clone())
+        emit_agent_event(sink, AgentEvent.TurnFinished { turn })
+        if assistant.tool_calls.len() == 0u64 {
+            emit_agent_event(sink, AgentEvent.Done)
+            return AgentRunResult { messages: move messages, usage: total_usage.clone(), finish_reason: final_finish.clone(), turns: turn }
+        }
+
+        for call in assistant.tool_calls {
+            emit_agent_event(sink, AgentEvent.ToolCallStarted { call: call.clone() })
+            emit_agent_event(sink, AgentEvent.PermissionRequested { call: call.clone() })
+            let decision = PermissionBroker.authorize(call.clone(), workspace)
+            let allowed = match decision {
+                PermissionDecision.Allow => true,
+                PermissionDecision.AllowForSession => true,
+                PermissionDecision.Ask => false,
+                PermissionDecision.Deny { .. } => false,
+            }
+            if !allowed {
+                let reason = match decision {
+                    PermissionDecision.Deny { reason } => reason.clone(),
+                    _ => "approval required".clone(),
+                }
+                let output = tool_denied_message(reason)
+                emit_agent_event(sink, AgentEvent.ToolCallFinished { call: call.clone(), output: output.clone(), is_error: true })
+                messages.push(ChatMessage.tool(call.id, call.name, output))
+                continue
+            }
+            let output = ToolExecutor.execute(call.clone(), workspace) catch {
+                err => {
+                    let rendered = "tool error: ${err.message}"
+                    emit_agent_event(sink, AgentEvent.ToolCallFinished { call: call.clone(), output: rendered.clone(), is_error: true })
+                    messages.push(ChatMessage.tool(call.id, call.name, rendered))
+                    continue
+                },
+            }
+            emit_agent_event(sink, AgentEvent.ToolCallFinished { call: call.clone(), output: output.clone(), is_error: false })
+            messages.push(ChatMessage.tool(call.id, call.name, output))
+        }
+    }
+}
+
+/// Test provider that asks for one tool on the first turn and finishes after
+/// receiving that tool result.
+pub layer ScriptedTestProvider: ModelProvider {
+    fn complete(request: CompletionRequest, sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let saw_tool = false
+        for m in request.messages {
+            if m.role == "tool" { saw_tool = true }
+        }
+        if saw_tool {
+            emit_agent_event(sink, AgentEvent.TextDelta { text: "done".clone() })
+            CompletionResult {
+                message: ChatMessage.assistant("done", []),
+                usage: Usage { input_tokens: 3, output_tokens: 1 },
+                finish_reason: "stop",
+            }
+        } else {
+            emit_agent_event(sink, AgentEvent.TextDelta { text: "working".clone() })
+            CompletionResult {
+                message: ChatMessage.assistant("", [ToolCall { id: "call1", name: "echo", arguments_json: "{\"text\":\"hi\"}" }]),
+                usage: Usage { input_tokens: 2, output_tokens: 1 },
+                finish_reason: "tool_calls",
+            }
+        }
+    }
+}
+
+pub layer EchoTestTools: ToolExecutor {
+    fn execute(call: ToolCall, _workspace: str) -> str fails { ToolError } {
+        "{\"echoed\":${call.arguments_json}}"
+    }
+}
+
+pub layer AllowTestPermissions: PermissionBroker {
+    fn authorize(_call: ToolCall, _workspace: str) -> PermissionDecision {
+        PermissionDecision.Allow
+    }
+}
+
+pub layer DenyTestPermissions: PermissionBroker {
+    fn authorize(_call: ToolCall, _workspace: str) -> PermissionDecision {
+        PermissionDecision.Deny { reason: "test denial".clone() }
+    }
+}
+
+test "agent loop executes approved tool then finishes" {
+    provide { ScriptedTestProvider, EchoTestTools, AllowTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent("/repo", "test-model", [ChatMessage.user("go")], AgentRunOptions {}, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        if outcome is .Ok(result) {
+            assert result.turns == 2u64
+            assert result.usage.input_tokens == 5u64
+            assert result.messages.len() == 4u64
+            assert result.messages[2].role == "tool"
+            assert result.messages[3].content == "done"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "agent loop records permission denial as tool output" {
+    provide { ScriptedTestProvider, EchoTestTools, DenyTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent("/repo", "test-model", [ChatMessage.user("go")], AgentRunOptions {}, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        if outcome is .Ok(result) {
+            assert result.turns == 2u64
+            assert result.messages[2].content.contains("permission denied")
+        } else {
+            assert false
+        }
+    }
+}

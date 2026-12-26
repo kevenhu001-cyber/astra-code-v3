@@ -1,0 +1,200 @@
+namespace core
+
+/// A model provider account saved by the user. `api_key` is never required in
+/// configuration; `api_key_env` is preferred for deployments and shell use.
+@derive(std.Json)
+pub struct ProviderConfig {
+    pub id: str,
+    pub kind: str,
+    pub base_url: str,
+    pub api_key_env: str = "",
+    pub api_key: str = "",
+    pub enabled: bool = true,
+}
+
+/// A model enabled independently from its provider, matching Astracode's
+/// provider-first BYOK model library.
+@derive(std.Json)
+pub struct ModelConfig {
+    pub id: str,
+    pub provider_id: str,
+    pub model: str,
+    pub display_name: str = "",
+    pub context_window: u64 = 0,
+    pub input_cost_per_million: f64 = 0.0,
+    pub output_cost_per_million: f64 = 0.0,
+    pub reasoning: bool = false,
+    pub enabled: bool = true,
+}
+
+@derive(std.Json)
+pub struct AstraConfig {
+    pub providers: Vec<ProviderConfig> = [],
+    pub models: Vec<ModelConfig> = [],
+    pub default_model: str = "",
+    pub theme: str = "auto",
+    pub permission_mode: str = "default",
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments_json: str,
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str = "",
+    pub name: str = "",
+    pub tool_call_id: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+}
+
+@derive(std.Json)
+pub struct Usage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub reasoning_tokens: u64 = 0,
+    pub cached_input_tokens: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters_json: str,
+}
+
+@derive(std.Json)
+pub struct Session {
+    pub id: str,
+    pub workspace: str,
+    pub title: str = "",
+    pub model: str = "",
+    pub created_at: str = "",
+    pub updated_at: str = "",
+    pub messages: Vec<ChatMessage> = [],
+    pub total_usage: Usage = Usage {},
+}
+
+pub struct CompletionRequest {
+    pub model: str,
+    pub system_prompt: str,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub max_output_tokens: u64 = 8192,
+    pub temperature: Option<f64> = Option.None,
+    pub reasoning_effort: str = "",
+    pub stream: bool = true,
+}
+
+pub struct CompletionResult {
+    pub message: ChatMessage,
+    pub usage: Usage = Usage {},
+    pub finish_reason: str = "",
+    pub raw_model: str = "",
+}
+
+pub struct ProviderError {
+    pub message: str,
+    pub status: u16 = 0,
+    pub retryable: bool = false,
+}
+
+pub struct ToolError {
+    pub message: str,
+    pub tool: str = "",
+    pub denied: bool = false,
+    pub retryable: bool = false,
+}
+
+pub enum AgentError {
+    Provider { error: ProviderError },
+    Tool { error: ToolError },
+    Invalid { message: str },
+    Cancelled,
+}
+
+@derive(std.Eq)
+pub enum PermissionDecision {
+    Allow,
+    AllowForSession,
+    Deny { reason: str },
+    Ask,
+}
+
+pub enum AgentEvent {
+    TextDelta { text: str },
+    ReasoningDelta { text: str },
+    ToolCallStarted { call: ToolCall },
+    ToolCallFinished { call: ToolCall, output: str, is_error: bool },
+    PermissionRequested { call: ToolCall },
+    UsageUpdated { usage: Usage },
+    TurnStarted { turn: u64 },
+    TurnFinished { turn: u64 },
+    Done,
+    Error { message: str },
+}
+
+/// The model seam used by the shared agent engine. Implementations stream
+/// user-visible deltas into `sink` and return the complete assistant message.
+pub shareable service ModelProvider {
+    fn complete(request: CompletionRequest, sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError };
+}
+
+/// The host tool seam. Desktop, CLI and TUI share this contract, while tests
+/// can replace it with an in-memory implementation.
+pub shareable service ToolExecutor {
+    fn execute(call: ToolCall, workspace: str) -> str fails { ToolError };
+}
+
+/// Interactive or policy-driven permission decisions are isolated behind this
+/// seam so the agent loop never depends on a concrete UI.
+pub shareable service PermissionBroker {
+    fn authorize(call: ToolCall, workspace: str) -> PermissionDecision;
+}
+
+pub struct AgentRunOptions {
+    pub max_turns: u32 = 32,
+    pub system_prompt: str = "",
+    pub tools: Vec<ToolSpec> = [],
+    pub max_output_tokens: u64 = 8192,
+    pub temperature: Option<f64> = Option.None,
+    pub reasoning_effort: str = "",
+}
+
+pub fn ChatMessage.user(content: str) -> ChatMessage {
+    ChatMessage { role: "user", content: content.clone() }
+}
+
+pub fn ChatMessage.assistant(content: str, tool_calls: Vec<ToolCall>) -> ChatMessage {
+    ChatMessage { role: "assistant", content: content.clone(), tool_calls: tool_calls.clone() }
+}
+
+pub fn ChatMessage.tool(call_id: str, name: str, content: str) -> ChatMessage {
+    ChatMessage { role: "tool", content: content.clone(), name: name.clone(), tool_call_id: call_id.clone() }
+}
+
+pub fn Usage.add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens + b.input_tokens,
+        output_tokens: a.output_tokens + b.output_tokens,
+        reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
+        cached_input_tokens: a.cached_input_tokens + b.cached_input_tokens,
+        cost_usd: a.cost_usd + b.cost_usd,
+    }
+}
+
+pub fn ProviderConfig.secretless_copy(p: ProviderConfig) -> ProviderConfig {
+    ProviderConfig {
+        id: p.id.clone(),
+        kind: p.kind.clone(),
+        base_url: p.base_url.clone(),
+        api_key_env: p.api_key_env.clone(),
+        api_key: if p.api_key.is_empty() { "" } else { "<redacted>" },
+        enabled: p.enabled,
+    }
+}

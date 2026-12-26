@@ -1,0 +1,263 @@
+namespace desktop
+
+struct DesktopState {
+    theme: ui.tokens.Theme = .Dark
+    workspace: str = "."
+    model_id: str = ""
+    models: Vec<str> = []
+    sessions: Vec<str> = []
+    selected_model: u64 = 0
+    model_open: bool = false
+    composer: ui.TextField = ui.TextField {}
+    messages: Vec<str> = []
+    running: bool = false
+    show_settings: bool = false
+}
+
+enum Msg {
+    Composer { change: ui.FieldChange }
+    Send
+    ToggleModelMenu
+    PickModel { index: u64 }
+    ToggleTheme
+    ToggleSettings
+    NewSession
+    Quit
+}
+
+fn composer_changed(move change: ui.FieldChange) -> Msg {
+    .Composer { change: move change }
+}
+
+fn pick_model(index: u64) -> Msg {
+    .PickModel { index }
+}
+
+fn chrome_theme(theme: ui.tokens.Theme) -> ui.Theme {
+    match theme { .Dark => ui.Theme.dark(), .Light => ui.Theme.light() }
+}
+
+fn message_bubble(mut v: ui.View<Msg>, key: str, text: str, user: bool, theme: ui.tokens.Theme) {
+    let t = chrome_theme(theme)
+    let bg = if user { t.accent.with_alpha(0.20) } else { t.surface }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 10.0)
+        radius: 12.0
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.55))
+        color: .Some(t.text)
+    })
+    v.col(key, ui.Box { style: st, w: .Fill }) { mut v =>
+        v.text("text", text, ui.StyleId.none())
+    }
+}
+
+fn draw(s: DesktopState, mut v: ui.View<Msg>) {
+    let t = chrome_theme(s.theme)
+    let root_bg = v.style(ui.Style { bg: .Some(t.bg) })
+    let sidebar_bg = v.style(ui.Style { bg: .Some(t.surface.with_alpha(0.72)), border_w: 1.0, border: .Some(t.border.with_alpha(0.45)) })
+    let panel_bg = v.style(ui.Style { bg: .Some(t.surface.with_alpha(0.36)), radius: 14.0, border_w: 1.0, border: .Some(t.border.with_alpha(0.45)) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, 0u8) })
+    let small_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0u8) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_bg }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(272.0), h: .Fill, pad: ui.Insets.all(14.0), gap: 14.0, style: sidebar_bg }) { mut v =>
+            v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let logo_st = v.style(ui.Style { radius: 8.0, bg: .Some(t.accent), color: .Some(ui.Color.srgb(255u8,255u8,255u8,1.0)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(7.0, 4.0) })
+                v.text("mark", "A", logo_st)
+                v.text("name", "Astracode", title_st)
+            }
+            ui.kit.button(mut v, "new", "New session", ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 9.0, fill: true }, s.theme, .NewSession)
+            v.text("projects-label", "PROJECT", small_st)
+            v.col("project-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 3.0 }) { mut v =>
+                v.text("project-name", s.workspace, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                v.text("project-kind", "Current workspace", muted_st)
+            }
+            v.text("sessions-label", "SESSIONS", small_st)
+            v.scroll("sessions", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                if s.sessions.len() == 0u64 {
+                    v.text("empty", "No saved sessions", muted_st)
+                } else {
+                    for i in 0..s.sessions.len() {
+                        v.text("s$i", s.sessions[i], muted_st)
+                    }
+                }
+            }
+            ui.kit.button(mut v, "settings", "Settings", ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 8.0 }, s.theme, .ToggleSettings)
+        }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(22.0, 16.0), gap: 14.0 }) { mut v =>
+            v.row("topbar", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.col("titlebox", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("title", "Autonomous coding session", title_st)
+                    v.text("subtitle", "Blood native desktop • shared core engine", muted_st)
+                }
+                v.spacer("middle", .Fill, .Fill)
+                let model_names: [str] = s.models.view_of()
+                ui.kit.select(mut v, "model", "Select model", model_names, .Some(s.selected_model), s.model_open, s.theme, .ToggleModelMenu, pick_model)
+                ui.kit.button(mut v, "theme", match s.theme { .Dark => "Light", .Light => "Dark" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 9.0 }, s.theme, .ToggleTheme)
+            }
+            v.col("conversation-shell", ui.Box { w: .Fill, h: .Fill, style: panel_bg, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.scroll("conversation", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                    if s.messages.len() == 0u64 {
+                        v.col("welcome", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                            v.text("welcome-title", "What should Astracode build?", title_st)
+                            v.text("welcome-copy", "Ask for a code change, inspection, test run, or repair. The desktop, CLI, and TUI share the same core engine.", muted_st)
+                        }
+                    } else {
+                        for i in 0..s.messages.len() {
+                            let user = s.messages[i].starts_with("You: ")
+                            message_bubble(mut v, "m$i", s.messages[i], user, s.theme)
+                        }
+                    }
+                }
+            }
+            v.row("composer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.field(mut v, "prompt", "Ask Astracode", s.composer, s.theme, composer_changed)
+                ui.kit.button(mut v, "send", if s.running { "Running" } else { "Send" }, ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true, disabled: s.running }, s.theme, .Send)
+            }
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+}
+
+fn desktop_agent_error_text(e: core.AgentError) -> str {
+    match e {
+        core.AgentError.Provider { error } => error.message.clone(),
+        core.AgentError.Tool { error } => error.message.clone(),
+        core.AgentError.Invalid { message } => message.clone(),
+        core.AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+fn run_agent_capture(prompt: str, model_id: str, workspace: str) -> std.Result<core.AgentRunResult, core.AgentError>
+    needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let ch = std.sync.Channel.unbounded<core.AgentEvent>()
+    let sink = ch.sink()
+    let outcome: std.Result<core.AgentRunResult, core.AgentError> = try {
+        .Ok(core.run_agent(workspace, model_id, [core.ChatMessage.user(prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16 }, sink)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close(ch)
+    let _ = std.sync.Channel.into_vec(move ch)
+    outcome
+}
+
+fn on(mut s: DesktopState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker } {
+    match msg {
+        .Composer { change } => { let _ = s.composer.apply_change(change) }
+        .Send => {
+            let text = s.composer.value.clone()
+            if !text.is_empty() && !s.running {
+                s.running = true
+                s.messages.push("You: $text")
+                s.composer.set("")
+                let outcome = run_agent_capture(text, s.model_id, s.workspace)
+                match outcome {
+                    .Ok(result) => {
+                        if result.messages.len() > 0u64 {
+                            let last = result.messages.len() - 1u64
+                            let answer = result.messages[last].content.clone()
+                            if answer.is_empty() {
+                                s.messages.push("Astracode: completed tool execution.".clone())
+                            } else {
+                                s.messages.push("Astracode: $answer")
+                            }
+                        }
+                        s.messages.push("Tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens}".clone())
+                    },
+                    .Err(err) => {
+                        s.messages.push("Astracode error: ${desktop_agent_error_text(err)}")
+                    },
+                }
+                s.running = false
+            }
+        }
+        .ToggleModelMenu => { s.model_open = !s.model_open }
+        .PickModel { index } => { s.selected_model = index; s.model_open = false }
+        .ToggleTheme => { s.theme = match s.theme { .Dark => .Light, .Light => .Dark } }
+        .ToggleSettings => { s.show_settings = !s.show_settings }
+        .NewSession => { s.messages.clear(); s.composer.set("") }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let models: Vec<str> = []
+    for m in config.models {
+        if m.enabled {
+            models.push(if m.display_name.is_empty() { m.id.clone() } else { m.display_name.clone() })
+        }
+    }
+    let workspace = std.path.resolve(".") catch { _ => "." }
+    let sessions = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    if models.len() == 0u64 { models.push("No model configured".clone()) }
+    DesktopState { workspace, models: move models, sessions: sessions.clone() }
+}
+
+fn run_ui(move state: DesktopState) -> u8 needs { ui.WindowHost, core.ModelProvider, core.ToolExecutor, core.PermissionBroker } {
+    ui.run("Astracode", 1180.0, 760.0, move state, draw, on)
+}
+
+fn launch_with_model(move state: DesktopState, provider: core.ProviderConfig, api_key: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, ui.WindowHost }
+{
+    let policy = core.PermissionPolicy { mode: "auto" }
+    if provider.kind == "anthropic" {
+        provide { core.HostTools, core.PolicyPermissions(policy), core.AnthropicProvider(provider, api_key) } {
+            run_ui(move state)
+        }
+    } else if provider.kind == "gemini" {
+        provide { core.HostTools, core.PolicyPermissions(policy), core.GeminiProvider(provider, api_key) } {
+            run_ui(move state)
+        }
+    } else {
+        provide { core.HostTools, core.PolicyPermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
+            run_ui(move state)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let http_config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_config), ui.WindowHost } {
+        let state = load_state()
+        let root = core.config_home()
+        let config = core.load_config_at(root) catch { _ => core.default_config() }
+        let selected: std.Result<(core.ProviderConfig, core.ModelConfig), core.ProviderError> = try {
+            .Ok(core.configured_or_env_model(config)?)
+        } catch {
+            err => .Err(err),
+        }
+        if selected is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
+                return run_ui(move state)
+            }
+        }
+        let .Ok((provider0, model0)) = selected else { return 2u8 }
+        let provider = core.ProviderConfig {
+            id: provider0.id.clone(), kind: provider0.kind.clone(), base_url: core.provider_base_url(provider0),
+            api_key_env: provider0.api_key_env.clone(), api_key: provider0.api_key.clone(), enabled: provider0.enabled,
+        }
+        let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider)?) } catch { err => .Err(err) }
+        if key_result is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
+                return run_ui(move state)
+            }
+        }
+        let .Ok(api_key) = key_result else { return 2u8 }
+        state.model_id = model0.model.clone()
+        if state.models.len() == 1u64 && state.models[0] == "No model configured" {
+            state.models[0] = model0.id.clone()
+        }
+        launch_with_model(move state, provider, api_key)
+    }
+}

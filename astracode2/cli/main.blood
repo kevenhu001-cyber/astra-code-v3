@@ -1,0 +1,377 @@
+namespace cli
+
+const VERSION: str = "0.1.0";
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn out_ignore(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => () }
+}
+
+fn help_text() -> str {
+    "Astracode 2.0 (Blood rewrite)\n\nUsage:\n  astracode [options] <prompt>\n  astracode -p <prompt> [--model ID] [--cwd DIR] [--always-approve]\n  astracode configure\n  astracode models\n  astracode sessions [--cwd DIR]\n  astracode doctor\n  astracode version [--json]\n\nCore options:\n  -p, --print <prompt>       Run one autonomous coding prompt\n  -m, --model <id>           Override configured default model\n      --cwd <dir>            Workspace directory\n      --always-approve       Approve host tools without prompting\n      --readonly             Deny write, shell and git tools\n  -h, --help                 Show help\n"
+}
+
+fn arg_value(args: Vec<str>, flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    ""
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn positional_prompt(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let skip = false
+    for i in 0u64..args.len() {
+        if skip {
+            skip = false
+            continue
+        }
+        let a = args[i]
+        if a == "-p" || a == "--print" || a == "-m" || a == "--model" || a == "--cwd" {
+            skip = true
+            continue
+        }
+        if a.starts_with("--") { continue }
+        parts.push(a.clone())
+    }
+    let joined = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { joined.push(" ") }
+        joined.push(parts[i])
+    }
+    joined
+}
+
+fn read_line_prompt(label: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(label)?
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let before = bytes.len()
+        let n = std.sys.Stdio.read_in_max(mut bytes, 1u64)?
+        if n == 0u64 { break }
+        let b = bytes.byte(before)
+        if b == '\n' || b == '\r' {
+            bytes.truncate(before)
+            break
+        }
+    }
+    bytes.into_str() catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn configured_or_env_model(config: core.AstraConfig) -> (core.ProviderConfig, core.ModelConfig) needs { std.sys.Env } fails { core.ProviderError } {
+    if !config.default_model.is_empty() {
+        for m in config.models {
+            if m.id == config.default_model && m.enabled {
+                for p in config.providers {
+                    if p.id == m.provider_id && p.enabled {
+                        return (p.clone(), m.clone())
+                    }
+                }
+            }
+        }
+        fail core.provider_error("default model is not enabled or its provider is missing: ${config.default_model}")
+    }
+    if std.sys.Env.var("OPENAI_API_KEY") is .Some(_) {
+        let p = core.ProviderConfig { id: "openai", kind: "openai", base_url: core.default_base_url("openai"), api_key_env: "OPENAI_API_KEY" }
+        let model_id = std.sys.Env.var("OPENAI_MODEL") ?? "gpt-4o-mini"
+        let m = core.ModelConfig { id: model_id.clone(), provider_id: "openai", model: model_id.clone() }
+        return (p, m)
+    }
+    fail core.provider_error("no model configured; run `astracode configure` or set OPENAI_API_KEY")
+}
+
+fn render_event(event: core.AgentEvent) -> str {
+    match event {
+        core.AgentEvent.TextDelta { text } => text.clone(),
+        core.AgentEvent.ReasoningDelta { .. } => "",
+        core.AgentEvent.ToolCallStarted { call } => "\n[tool] ${call.name}\n",
+        core.AgentEvent.ToolCallFinished { call, is_error, .. } => {
+            if is_error { "\n[tool-error] ${call.name}\n" } else { "" }
+        },
+        core.AgentEvent.PermissionRequested { .. } => "",
+        core.AgentEvent.UsageUpdated { .. } => "",
+        core.AgentEvent.TurnStarted { .. } => "",
+        core.AgentEvent.TurnFinished { .. } => "",
+        core.AgentEvent.Done => "\n",
+        core.AgentEvent.Error { message } => "\n[error] $message\n",
+    }
+}
+
+fn agent_error_text(e: core.AgentError) -> str {
+    match e {
+        core.AgentError.Provider { error } => error.message.clone(),
+        core.AgentError.Tool { error } => error.message.clone(),
+        core.AgentError.Invalid { message } => message.clone(),
+        core.AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+
+pub layer InteractivePermissions(policy: core.PermissionPolicy): core.PermissionBroker needs { std.sys.Stdio } {
+    let session_allowed: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn authorize(call: core.ToolCall, workspace: str) -> core.PermissionDecision {
+        let already = std.sync.Mutex.with<Vec<str>, bool>(session_allowed, |mut names: Vec<str>| -> bool {
+            let found = false
+            for name in names {
+                if name == call.name { found = true }
+            }
+            found
+        })
+        if already { return core.PermissionDecision.Allow }
+        let base = policy.decision(call)
+        if base != core.PermissionDecision.Ask {
+            return base
+        }
+        let shown = "\n[permission] ${call.name} in $workspace\narguments: ${call.arguments_json}\nAllow once? [y]es / [s]ession / [n]o: "
+        let answer = read_line_prompt(shown) catch { _ => "" }
+        if answer == "y" || answer == "yes" || answer == "a" || answer == "allow" {
+            core.PermissionDecision.Allow
+        } else if answer == "s" || answer == "session" {
+            let _ = std.sync.Mutex.with<Vec<str>, bool>(session_allowed, |mut names: Vec<str>| -> bool {
+                names.push(call.name.clone())
+                true
+            })
+            core.PermissionDecision.AllowForSession
+        } else {
+            core.PermissionDecision.Deny { reason: "denied by user".clone() }
+        }
+    }
+}
+
+fn invoke_agent(prompt: str, model_id: str, workspace: str) -> std.Result<core.AgentRunResult, core.AgentError>
+    needs { std.sys.Stdio, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let ch = std.sync.Channel.unbounded<core.AgentEvent>()
+    let sink = ch.sink()
+    let outcome: std.Result<core.AgentRunResult, core.AgentError> = scope {
+        let renderer = fork {
+            loop {
+                let event = ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => break,
+                }
+                out_ignore(render_event(event))
+            }
+        }
+        let result: std.Result<core.AgentRunResult, core.AgentError> = try {
+            .Ok(core.run_agent(workspace, model_id, [core.ChatMessage.user(prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 24 }, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        let _ = std.tasks.Task.join(move renderer)
+        result
+    }
+    std.sync.Channel.close(ch)
+    let _ = std.sync.Channel.into_vec(move ch)
+    outcome
+}
+
+fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: bool, readonly: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client }
+{
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let selected: std.Result<(core.ProviderConfig, core.ModelConfig), core.ProviderError> = try {
+        .Ok(configured_or_env_model(config)?)
+    } catch {
+        err => .Err(err),
+    }
+    if selected is .Err(err) {
+        std.sys.Stdio.eprintln("astracode: ${err.message}")
+        return 2u8
+    }
+    let .Ok((provider0, model0)) = selected else { return 2u8 }
+    let provider = core.ProviderConfig {
+        id: provider0.id.clone(),
+        kind: provider0.kind.clone(),
+        base_url: core.provider_base_url(provider0),
+        api_key_env: provider0.api_key_env.clone(),
+        api_key: provider0.api_key.clone(),
+        enabled: provider0.enabled,
+    }
+    let model_id = if model_override.is_empty() { model0.model.clone() } else { model_override.clone() }
+    if provider.kind != "openai" && provider.kind != "openai-compatible" && provider.kind != "anthropic" && provider.kind != "gemini" {
+        std.sys.Stdio.eprintln("astracode: provider kind ${provider.kind} is recognized but its adapter is not available yet")
+        return 2u8
+    }
+    let api_key = core.resolve_api_key(provider) catch {
+        err => {
+            std.sys.Stdio.eprintln("astracode: ${err.message}")
+            return 2u8
+        },
+    }
+    if api_key.is_empty() {
+        std.sys.Stdio.eprintln("astracode: provider has no API key; configure a key or environment variable")
+        return 2u8
+    }
+    let mode = if readonly { "readonly" } else if always_approve { "always-approve" } else { "default" }
+    let policy = core.PermissionPolicy { mode }
+    let outcome: std.Result<core.AgentRunResult, core.AgentError> = if provider.kind == "anthropic" {
+        provide { core.HostTools, InteractivePermissions(policy), core.AnthropicProvider(provider, api_key) } {
+            invoke_agent(prompt, model_id, workspace)
+        }
+    } else if provider.kind == "gemini" {
+        provide { core.HostTools, InteractivePermissions(policy), core.GeminiProvider(provider, api_key) } {
+            invoke_agent(prompt, model_id, workspace)
+        }
+    } else {
+        provide { core.HostTools, InteractivePermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
+            invoke_agent(prompt, model_id, workspace)
+        }
+    }
+    match outcome {
+        .Ok(result) => {
+            let now = std.sys.Clock.now()
+            let session = core.Session {
+                id: core.hex64(now),
+                workspace: workspace.clone(),
+                title: prompt.clone(),
+                model: model_id.clone(),
+                created_at: "$now",
+                updated_at: "$now",
+                messages: result.messages.clone(),
+                total_usage: result.usage.clone(),
+            }
+            core.save_session_at(root, session) catch { _ => () }
+            if result.usage.input_tokens + result.usage.output_tokens > 0u64 {
+                std.sys.Stdio.eprintln("tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens}")
+            }
+            0u8
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("astracode: ${agent_error_text(err)}")
+            1u8
+        },
+    }
+}
+
+fn configure_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let kind = read_line_prompt("Provider kind [openai/openai-compatible/anthropic/gemini] (openai): ") catch { _ => "" }
+    let kind = if kind.is_empty() { "openai" } else { kind }
+    let base_default = core.default_base_url(kind)
+    let base = read_line_prompt("Base URL ($base_default): ") catch { _ => "" }
+    let base = if base.is_empty() { base_default } else { base }
+    let env_name = read_line_prompt("API key environment variable (OPENAI_API_KEY): ") catch { _ => "" }
+    let env_name = if env_name.is_empty() { "OPENAI_API_KEY" } else { env_name }
+    let model = read_line_prompt("Model id: ") catch { _ => "" }
+    if model.is_empty() {
+        std.sys.Stdio.eprintln("astracode: model id is required")
+        return 2u8
+    }
+    let provider = core.ProviderConfig { id: kind.clone(), kind: kind.clone(), base_url: base.clone(), api_key_env: env_name.clone() }
+    let model_config = core.ModelConfig { id: model.clone(), provider_id: provider.id.clone(), model: model.clone() }
+    let existing = core.load_config_at(root) catch { _ => core.default_config() }
+    let updated = core.upsert_model(core.upsert_provider(existing, provider), model_config)
+    updated.default_model = model.clone()
+    core.save_config_at(root, updated) catch {
+        err => {
+            std.sys.Stdio.eprintln("astracode: could not save config: ${err.message}")
+            return 1u8
+        },
+    }
+    out_ignore("Saved configuration in ${core.config_path_at(root)}\n")
+    0u8
+}
+
+fn models_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    if config.models.len() == 0u64 {
+        out_ignore("No configured models. Set OPENAI_API_KEY for the environment fallback or run `astracode configure`.\n")
+        return 0u8
+    }
+    for m in config.models {
+        let mark = if m.id == config.default_model { "*" } else { " " }
+        let line = "$mark ${m.id} provider=${m.provider_id} model=${m.model} enabled=${m.enabled}\n"
+        out_ignore(line)
+    }
+    0u8
+}
+
+fn sessions_command(workspace: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let ids = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    if ids.len() == 0u64 {
+        out_ignore("No sessions for this workspace.\n")
+        return 0u8
+    }
+    for id in ids {
+        out_ignore("$id\n")
+    }
+    0u8
+}
+
+fn doctor_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config_path = core.config_path_at(root)
+    let exists = std.sys.Fs.exists(config_path) catch { _ => false }
+    let openai = if std.sys.Env.var("OPENAI_API_KEY") is .Some(_) { "set" } else { "not set" }
+    let text = "Astracode doctor\nversion: $VERSION\nconfig home: $root\nconfig file: $config_path (${exists})\nOPENAI_API_KEY: $openai\n"
+    out_ignore(text)
+    0u8
+}
+
+fn canonical_workspace(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) catch { _ => path.clone() }
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    if args.len() == 0u64 || has_flag(args, "--help") || has_flag(args, "-h") {
+        out_ignore(help_text())
+        return 0u8
+    }
+    let command = args[0]
+    if command == "version" || command == "--version" {
+        if has_flag(args, "--json") {
+            out_ignore("{\"name\":\"astracode\",\"version\":\"$VERSION\",\"language\":\"blood\"}\n")
+        } else {
+            out_ignore("astracode $VERSION\n")
+        }
+        return 0u8
+    }
+    if command == "doctor" { return doctor_command() }
+    if command == "configure" { return configure_command() }
+    if command == "models" { return models_command() }
+    if command == "sessions" {
+        let cwd = arg_value(args, "--cwd")
+        return sessions_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }))
+    }
+    let prompt = if arg_value(args, "-p").is_empty() { arg_value(args, "--print") } else { arg_value(args, "-p") }
+    let prompt = if prompt.is_empty() { positional_prompt(args) } else { prompt }
+    if prompt.is_empty() {
+        std.sys.Stdio.eprintln("astracode: missing prompt (TUI is not implemented in this package yet)")
+        return 2u8
+    }
+    let model = if arg_value(args, "-m").is_empty() { arg_value(args, "--model") } else { arg_value(args, "-m") }
+    let cwd = arg_value(args, "--cwd")
+    run_prompt(
+        prompt,
+        model,
+        canonical_workspace(if cwd.is_empty() { "." } else { cwd }),
+        has_flag(args, "--always-approve") || has_flag(args, "--yolo") || has_flag(args, "--dangerously-skip-permissions"),
+        has_flag(args, "--readonly") || has_flag(args, "--no-write"),
+    )
+}
+
+pub fn main() -> u8 {
+    let http_config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_config) } {
+        dispatch(std.os.args())
+    }
+}
