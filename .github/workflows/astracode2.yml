@@ -35,9 +35,9 @@ jobs:
           cd "$HOME/wgpu-native"
           gh release download v29.0.1.1 --repo gfx-rs/wgpu-native -p wgpu-linux-x86_64-release.zip --clobber
           unzip -q wgpu-linux-x86_64-release.zip
-          mkdir -p "$HOME/.local/wgpu-native/include" "$HOME/.local/wgpu-native/lib"
-          cp -r include/* "$HOME/.local/wgpu-native/include/"
-          cp lib/libwgpu_native.so "$HOME/.local/wgpu-native/lib/"
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -r include/* /usr/local/include/
+          sudo cp lib/libwgpu_native.so /usr/local/lib/
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Configure wgpu clang wrapper
@@ -51,7 +51,7 @@ jobs:
               *) args="$args '$(printf "%s" "$a" | sed "s/'/'\\''/g")'" ;;
             esac
           done
-          eval "exec clang -DUI_LINUX_HAS_WGPU=1 -I$HOME/.local/wgpu-native/include -L$HOME/.local/wgpu-native/lib -Wl,-rpath,$HOME/.local/wgpu-native/lib $args"
+          eval "exec clang -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib $args"
           SH
           chmod +x "$HOME/wgpu-cc"
       - name: Fetch pinned Blood packages
