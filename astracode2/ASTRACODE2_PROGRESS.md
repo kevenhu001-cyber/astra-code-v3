@@ -169,3 +169,11 @@
 - Web 能力第一阶段：新增权限/审计边界内的 `web_fetch` 工具，支持 http/https、响应大小与字符截断、status/content-type 元数据。真实 localhost HTTP 集成返回 `hello web fetch integration`，证据 `evidence/web-fetch/`。通用 web_search 仍未实现。
 
 - Linux 发行包第一阶段：新增 `packaging/linux/build-deb.sh`，真实生成 `astracode_0.1.0_amd64.deb`，内含 CLI/TUI/desktop、`wgpu_native`、桌面入口和 launcher。已用 `dpkg-deb -x` 解包验证 `astracode version` 与 desktop 对 bundled wgpu 的动态链接；证据和 SHA256 在 `evidence/packaging/`。AppImage、MSI/EXE、DMG 未完成。
+
+### 恢复点（2026-12-27 21:02 CST）
+
+- 最近本地提交（尚未 push，因系统要求暂停 PR CI 重试直到用户回复）：`75549d9c` hooks、`6e083936` web_fetch、`af793712` performance doc、`c8f32301` Linux DEB packaging。分支领先 origin 4 个提交。
+- 最新回归：core 32/32，CLI/Desktop/TUI `blood check` 全通过。
+- PR #19 已开但只推到 `875ff755`；本地还有上述 4 个提交未进入 PR。恢复后应先根据用户/系统状态决定是否 push。
+- CI 状态：macOS Blood job 曾通过；Windows path 单测和 Linux wgpu 头文件路径问题已修复但尚未看到修复后全绿；最新 Linux 失败是 raw.githubusercontent 503 外部故障。原 Rust cargo audit heapless failure 与 Blood rewrite 无关。
+- Blueprint 已被用户接受并保存到 Devin settings（Blood/wgpu/Linux native build environment）。
