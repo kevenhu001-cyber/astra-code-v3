@@ -57,9 +57,6 @@ jobs:
       - name: Fetch pinned Blood packages
         working-directory: astracode2
         run: blood pkg fetch
-      - name: Fetch pinned Blood packages
-        working-directory: astracode2
-        run: blood pkg fetch
       - name: Test core
         working-directory: astracode2
         run: blood test core
@@ -101,6 +98,9 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        run: blood pkg fetch
       - name: Test core
         working-directory: astracode2
         run: blood test core
