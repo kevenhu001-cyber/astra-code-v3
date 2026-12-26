@@ -77,3 +77,10 @@
 - 同一会话继续输入 `write again`：mock 协议服务器因收到首轮 tool 结果直接返回文本，证明多轮历史已随请求发送；保存的 session JSON 含 6 条消息和两个用户 prompt（`write hello`、`write again`）。
 - 证据：`evidence/tui-permission-prompt.png`、`evidence/tui-multiturn.png`。
 - 注意：TUI 审批区当前是键盘快捷键面板，尚缺 rejection feedback 输入框、细粒度规则展示和鼠标操作。
+
+
+### 桌面会话恢复与模型切换修正（2026-12-27）
+
+- 桌面启动时加载当前 workspace 的持久化会话索引与内容缓存；侧边栏会话可点击，点击后重建用户/助手/工具消息视图、恢复 `history`、会话 id 和模型，后续 prompt 会携带恢复后的上下文。
+- Linux GUI 实测：点击 `/tmp/astra-perm-test` 下的既有会话后，桌面正确显示 `write hello`、工具结果和最终回答。证据：`evidence/desktop-session-restored.png`。
+- 模型选择器现在会把选择项映射到配置中的真实后端 model id；跨供应商动态路由仍未完成，当前切换只在同一 provider 或兼容 endpoint 下视为有效。

@@ -5,6 +5,7 @@ struct DesktopState {
     workspace: str = "."
     model_id: str = ""
     models: Vec<str> = []
+    model_backend_ids: Vec<str> = []
     sessions: Vec<str> = []
     selected_model: u64 = 0
     model_open: bool = false
@@ -19,6 +20,8 @@ struct DesktopState {
     history: Vec<core.ChatMessage> = []
     pending_permissions: Vec<core.PermissionRequest> = []
     permission_mode: str = "default"
+    session_cache: Vec<core.Session> = []
+    session_seq: u64 = 0
 }
 
 enum Msg {
@@ -26,6 +29,7 @@ enum Msg {
     Send
     ToggleModelMenu
     PickModel { index: u64 }
+    OpenSession { index: u64 }
     ToggleTheme
     ToggleSettings
     NewSession
@@ -151,6 +155,7 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                 } else {
                     for i in 0..s.sessions.len() {
                         v.text("s$i", s.sessions[i], muted_st)
+                        v.on_click(.OpenSession { index: i })
                     }
                 }
             }
@@ -307,6 +312,25 @@ fn desktop_agent_error_text(e: core.AgentError) -> str {
     }
 }
 
+fn append_history_view(mut s: DesktopState, messages: Vec<core.ChatMessage>) {
+    s.messages.clear()
+    for m in messages {
+        if m.role == "user" {
+            s.messages.push("You: ${m.content}")
+        } else if m.role == "assistant" {
+            if !m.content.is_empty() {
+                s.messages.push("Astracode: ${m.content}")
+            }
+            for call in m.tool_calls {
+                s.messages.push("• tool ${call.name}".clone())
+            }
+        } else if m.role == "tool" {
+            s.messages.push("✓ ${m.name}: ${m.content}")
+        }
+    }
+    s.stream_open = false
+}
+
 fn drain_agent_updates(mut s: DesktopState, ui_ch: std.sync.Channel<Msg>) {
     loop {
         let next = ui_ch.try_recv()
@@ -380,10 +404,35 @@ fn on(
             s.messages.push("Permission rejected.".clone())
         }
         .ToggleModelMenu => { s.model_open = !s.model_open }
-        .PickModel { index } => { s.selected_model = index; s.model_open = false }
+        .PickModel { index } => {
+            s.selected_model = index
+            s.model_open = false
+            if index < s.model_backend_ids.len() && !s.model_backend_ids[index].is_empty() {
+                s.model_id = s.model_backend_ids[index].clone()
+            }
+        }
+        .OpenSession { index } => {
+            if index < s.sessions.len() {
+                if index < s.session_cache.len() {
+                    let loaded = s.session_cache[index]
+                    s.session_id = loaded.id.clone()
+                    if !loaded.model.is_empty() { s.model_id = loaded.model.clone() }
+                    s.history = loaded.messages.clone()
+                    append_history_view(mut s, loaded.messages.clone())
+                    s.running = false
+                }
+            }
+        }
         .ToggleTheme => { s.theme = match s.theme { .Dark => .Light, .Light => .Dark } }
         .ToggleSettings => { s.show_settings = !s.show_settings }
-        .NewSession => { s.messages.clear(); s.composer.set(""); s.history.clear(); s.stream_open = false }
+        .NewSession => {
+            s.messages.clear()
+            s.composer.set("")
+            s.history.clear()
+            s.stream_open = false
+            s.session_seq += 1u64
+            s.session_id = "${s.session_id}-${s.session_seq}".clone()
+        }
         .Quit => {
             if s.pending_permissions.len() > 0u64 {
                 answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "window closed".clone() })
@@ -398,16 +447,34 @@ fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
     let root = core.config_home()
     let config = core.load_config_at(root) catch { _ => core.default_config() }
     let models: Vec<str> = []
+    let model_backend_ids: Vec<str> = []
     for m in config.models {
         if m.enabled {
             models.push(if m.display_name.is_empty() { m.id.clone() } else { m.display_name.clone() })
+            model_backend_ids.push(m.model.clone())
         }
     }
     let workspace = std.path.resolve(".") catch { _ => "." }
-    let sessions = core.list_session_ids_at(root, workspace) catch { _ => [] }
-    if models.len() == 0u64 { models.push("No model configured".clone()) }
+    let session_ids = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    let sessions: Vec<str> = []
+    let session_cache: Vec<core.Session> = []
+    for id in session_ids {
+        let loaded: std.Result<core.Session, core.StoreError> = try {
+            .Ok(core.load_session_at(root, workspace, id)?)
+        } catch {
+            err => .Err(err),
+        }
+        if loaded is .Ok(session) {
+            sessions.push(id.clone())
+            session_cache.push(session)
+        }
+    }
+    if models.len() == 0u64 {
+        models.push("No model configured".clone())
+        model_backend_ids.push("".clone())
+    }
     let now = std.sys.Clock.now()
-    DesktopState { workspace, models: move models, sessions: sessions.clone(), session_id: "s$now".clone(), config_root: root.clone(), permission_mode: config.permission_mode.clone() }
+    DesktopState { workspace, models: move models, model_backend_ids: move model_backend_ids, sessions: sessions.clone(), session_id: "s$now".clone(), config_root: root.clone(), permission_mode: config.permission_mode.clone(), session_cache: move session_cache }
 }
 
 fn run_ui(move state: DesktopState, move perm: PermissionUi) -> u8
@@ -509,6 +576,9 @@ pub fn main() -> u8 {
         state.model_id = model0.model.clone()
         if state.models.len() == 1u64 && state.models[0] == "No model configured" {
             state.models[0] = model0.id.clone()
+        }
+        if state.model_backend_ids.len() == 1u64 && state.model_backend_ids[0].is_empty() {
+            state.model_backend_ids[0] = model0.model.clone()
         }
         launch_with_model(move state, provider, api_key)
     }

@@ -17,7 +17,7 @@
 - [ ] todo 计划模式
 - [ ] todo 上下文压缩、Token 精确统计、费用估算
 - [x] done 会话 JSON 持久化保存/读取/列表
-- [ ] todo 会话恢复、fork、rewind、导出、分享
+- [ ] partial 会话恢复（Desktop 可点击恢复持久化会话；fork、rewind、导出、分享待实现）
 
 ## 模型生态与 BYOK
 
@@ -29,7 +29,7 @@
 - [x] done Anthropic Messages 适配器（请求、非流式、SSE 文本/工具调用增量；本地协议集成通过）
 - [x] done Gemini generateContent/streamGenerateContent 适配器（文本与 functionCall；本地协议集成通过）
 - [ ] todo models.dev 目录同步与本地缓存
-- [ ] todo 自定义供应商/模型删除、切换 UI/命令
+- [ ] partial 自定义供应商/模型删除、切换 UI/命令（Desktop 选择器已映射真实 model id；跨 provider 路由与删除管理待实现）
 - [ ] todo 安全凭据存储（OS keychain 或加密存储）
 
 ## 工具与工作区
