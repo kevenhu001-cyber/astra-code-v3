@@ -12,6 +12,13 @@ struct DesktopState {
     messages: Vec<str> = []
     running: bool = false
     show_settings: bool = false
+    stream_open: bool = false
+    tick: u64 = 0
+    session_id: str = ""
+    config_root: str = ""
+    history: Vec<core.ChatMessage> = []
+    pending_permissions: Vec<core.PermissionRequest> = []
+    permission_mode: str = "default"
 }
 
 enum Msg {
@@ -23,6 +30,28 @@ enum Msg {
     ToggleSettings
     NewSession
     Quit
+    Tick
+    Stream { text: str }
+    Line { text: str }
+    Done { text: str, input_tokens: u64, output_tokens: u64, messages: Vec<core.ChatMessage> }
+    Failed { text: str }
+    PermissionAllowOnce
+    PermissionAllowAlways
+    PermissionReject
+}
+
+struct AgentRequest {
+    prompt: str = ""
+    model_id: str = ""
+    workspace: str = "."
+    session_id: str = ""
+    config_root: str = ""
+    messages: Vec<core.ChatMessage> = []
+}
+
+linear struct PermissionUi {
+    requests: std.sync.Channel<core.PermissionRequest>,
+    response_sink: std.sync.Sink<core.PermissionDecision>,
 }
 
 fn composer_changed(move change: ui.FieldChange) -> Msg {
@@ -68,6 +97,29 @@ fn message_bubble(mut v: ui.View<Msg>, key: str, text: str, user: bool, theme: u
     })
     v.col(key, ui.Box { style: st, w: .Fill }) { mut v =>
         v.text("text", text, v.style(ui.Style { color: .Some(t.text) }))
+    }
+}
+
+fn permission_card(mut v: ui.View<Msg>, req: core.PermissionRequest, theme: ui.tokens.Theme) {
+    let t = chrome_theme(theme)
+    let warn = ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.all(12.0)
+        radius: 12.0
+        bg: .Some(ui.Color.over_srgb(t.surface, warn, 0.10))
+        border_w: 1.0
+        border: .Some(warn.with_alpha(0.45))
+        color: .Some(t.text)
+    })
+    v.col("permission", ui.Box { style: st, gap: 8.0 }) { mut v =>
+        v.text("permission-title", "Permission required", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
+        v.text("permission-tool", "Tool: ${req.call.name}", v.style(ui.Style { color: .Some(t.text) }))
+        v.text("permission-args", req.call.arguments_json, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0u8) }))
+        v.row("permission-actions", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "allow-once", "Allow once", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }, theme, .PermissionAllowOnce)
+            ui.kit.button(mut v, "allow-always", "Always allow", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }, theme, .PermissionAllowAlways)
+            ui.kit.button(mut v, "reject", "Reject", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 8.0 }, theme, .PermissionReject)
+        }
     }
 }
 
@@ -130,6 +182,9 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if s.pending_permissions.len() > 0u64 {
+                permission_card(mut v, s.pending_permissions[0u64], s.theme)
+            }
             v.row("composer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 ui.kit.field(mut v, "prompt", "Ask Astracode", s.composer, s.theme, composer_changed)
                 solid_button(mut v, "send", if s.running { "Running" } else { "Send" }, 96.0, s.theme, .Send)
@@ -137,6 +192,110 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
         }
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+}
+
+fn desktop_agent_worker(
+    req_ch: std.sync.Channel<AgentRequest>,
+    ui_sink: std.sync.Sink<Msg>,
+) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, std.tasks.Tasks, std.sys.Fs } {
+    loop {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let events = std.sync.Channel.unbounded<core.AgentEvent>()
+        let event_sink = events.sink()
+        let outcome = scope {
+            let forwarder = fork {
+                let forward_sink = ui_sink.share()
+                let stream = ""
+                loop {
+                    let event = events.recv() catch {
+                        std.sync.ChannelClosed { .. } => break,
+                    }
+                    match event {
+                        core.AgentEvent.TextDelta { text } => {
+                            stream.push(text)
+                            let _ = forward_sink.send(Msg.Stream { text: stream.clone() })
+                        },
+                        core.AgentEvent.ToolCallStarted { call } => {
+                            let _ = forward_sink.send(Msg.Line { text: "• tool ${call.name}".clone() })
+                        },
+                        core.AgentEvent.ToolCallFinished { call, output, is_error } => {
+                            let mark = if is_error { "✗" } else { "✓" }
+                            let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $output".clone() })
+                        },
+                        core.AgentEvent.Error { message } => {
+                            let _ = forward_sink.send(Msg.Line { text: "error: $message".clone() })
+                        },
+                        _ => (),
+                    }
+                }
+                std.sync.Sink.release(move forward_sink)
+            }
+            let result: std.Result<core.AgentRunResult, core.AgentError> = try {
+                .Ok(core.run_agent(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16 }, event_sink)?)
+            } catch {
+                err => .Err(err),
+            }
+            std.sync.Sink.release(move event_sink)
+            let _ = std.tasks.Task.join(move forwarder)
+            result
+        }
+        std.sync.Channel.close(events)
+        let _ = std.sync.Channel.into_vec(move events)
+        match outcome {
+            .Ok(result) => {
+                let text = if result.messages.len() > 0u64 {
+                    result.messages[result.messages.len() - 1u64].content.clone()
+                } else {
+                    "".clone()
+                }
+                let usage = result.usage
+                let session = core.Session {
+                    id: req.session_id.clone(), workspace: req.workspace.clone(), title: req.prompt.clone(), model: req.model_id.clone(),
+                    messages: result.messages.clone(), total_usage: usage.clone(),
+                }
+                let _ = try { core.save_session_at(req.config_root, session)? } catch { core.StoreError { .. } => () }
+                let _ = ui_sink.send(Msg.Done { text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, messages: result.messages.clone() })
+            },
+            .Err(err) => {
+                let _ = ui_sink.send(Msg.Failed { text: desktop_agent_error_text(err) })
+            },
+        }
+    }
+}
+
+fn apply_agent_update(mut s: DesktopState, move msg: Msg) {
+    match msg {
+        .Stream { text } => {
+            if s.stream_open && s.messages.len() > 0u64 {
+                s.messages[s.messages.len() - 1u64] = "Astracode: $text"
+            } else {
+                s.messages.push("Astracode: $text")
+                s.stream_open = true
+            }
+        },
+        .Line { text } => s.messages.push(text),
+        .Done { text, input_tokens, output_tokens, messages } => {
+            s.history = messages.clone()
+            if text.len() > 0u64 {
+                if s.stream_open && s.messages.len() > 0u64 {
+                    s.messages[s.messages.len() - 1u64] = "Astracode: $text"
+                } else {
+                    s.messages.push("Astracode: $text")
+                }
+            }
+            s.messages.push("Tokens: input=$input_tokens output=$output_tokens".clone())
+            s.running = false
+            s.stream_open = false
+        },
+        .Failed { text } => {
+            s.messages.push("Astracode error: $text")
+            s.running = false
+            s.stream_open = false
+        },
+        _ => (),
+    }
 }
 
 fn desktop_agent_error_text(e: core.AgentError) -> str {
@@ -148,63 +307,94 @@ fn desktop_agent_error_text(e: core.AgentError) -> str {
     }
 }
 
-fn run_agent_capture(prompt: str, model_id: str, workspace: str) -> std.Result<core.AgentRunResult, core.AgentError>
-    needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
-{
-    let ch = std.sync.Channel.unbounded<core.AgentEvent>()
-    let sink = ch.sink()
-    let outcome: std.Result<core.AgentRunResult, core.AgentError> = try {
-        .Ok(core.run_agent(workspace, model_id, [core.ChatMessage.user(prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16 }, sink)?)
-    } catch {
-        err => .Err(err),
+fn drain_agent_updates(mut s: DesktopState, ui_ch: std.sync.Channel<Msg>) {
+    loop {
+        let next = ui_ch.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(update) = next else { break }
+        apply_agent_update(mut s, move update)
     }
-    std.sync.Sink.release(move sink)
-    std.sync.Channel.close(ch)
-    let _ = std.sync.Channel.into_vec(move ch)
-    outcome
 }
 
-fn on(mut s: DesktopState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker } {
+fn drain_permission_requests(mut s: DesktopState, perm: PermissionUi) {
+    loop {
+        let next = perm.requests.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(req) = next else { break }
+        s.pending_permissions.push(req)
+    }
+}
+
+fn answer_permission(mut s: DesktopState, perm: PermissionUi, move decision: core.PermissionDecision) {
+    if s.pending_permissions.len() == 0u64 { return }
+    let _req = s.pending_permissions.remove(0u64) catch { std.NotFound {} => return }
+    let _ = perm.response_sink.try_send(move decision)
+}
+
+fn on(
+    mut s: DesktopState,
+    move msg: Msg,
+    move cmds: ui.Cmds<Msg>,
+    req_sink: std.sync.Sink<AgentRequest>,
+    ui_ch: std.sync.Channel<Msg>,
+    perm: PermissionUi,
+) -> ui.Cmds<Msg> {
     match msg {
         .Composer { change } => { let _ = s.composer.apply_change(change) }
         .Send => {
-            let text = s.composer.value.clone()
+            let text = s.composer.value.trim()
             if !text.is_empty() && !s.running {
-                s.running = true
-                s.messages.push("You: $text")
-                s.composer.set("")
-                let outcome = run_agent_capture(text, s.model_id, s.workspace)
-                match outcome {
-                    .Ok(result) => {
-                        if result.messages.len() > 0u64 {
-                            let last = result.messages.len() - 1u64
-                            let answer = result.messages[last].content.clone()
-                            if answer.is_empty() {
-                                s.messages.push("Astracode: completed tool execution.".clone())
-                            } else {
-                                s.messages.push("Astracode: $answer")
-                            }
-                        }
-                        s.messages.push("Tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens}".clone())
-                    },
-                    .Err(err) => {
-                        s.messages.push("Astracode error: ${desktop_agent_error_text(err)}")
-                    },
+                s.history.push(core.ChatMessage.user(text.clone()))
+                let req = AgentRequest {
+                    prompt: text.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone(),
+                    session_id: s.session_id.clone(), config_root: s.config_root.clone(), messages: s.history.clone(),
                 }
-                s.running = false
+                if req_sink.try_send(move req) is .Ok(_) {
+                    s.running = true
+                    s.stream_open = false
+                    s.messages.push("You: $text")
+                    s.composer.set("")
+                    cmds.after(std.time.millis(80i64), .Tick)
+                } else {
+                    let _ = try { s.history.pop()? } catch { std.NotFound {} => core.ChatMessage.user("") }
+                    s.messages.push("Astracode error: agent queue is full".clone())
+                }
             }
+        }
+        .Tick => {
+            drain_agent_updates(mut s, ui_ch)
+            drain_permission_requests(mut s, perm)
+            if s.running { cmds.after(std.time.millis(80i64), .Tick) }
+        }
+        .Stream { .. } | .Line { .. } | .Done { .. } | .Failed { .. } => apply_agent_update(mut s, move msg),
+        .PermissionAllowOnce => {
+            answer_permission(mut s, perm, core.PermissionDecision.Allow)
+            s.messages.push("Permission allowed once.".clone())
+        }
+        .PermissionAllowAlways => {
+            answer_permission(mut s, perm, core.PermissionDecision.AllowForSession)
+            s.messages.push("Permission allowed for this session.".clone())
+        }
+        .PermissionReject => {
+            answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "rejected by user".clone() })
+            s.messages.push("Permission rejected.".clone())
         }
         .ToggleModelMenu => { s.model_open = !s.model_open }
         .PickModel { index } => { s.selected_model = index; s.model_open = false }
         .ToggleTheme => { s.theme = match s.theme { .Dark => .Light, .Light => .Dark } }
         .ToggleSettings => { s.show_settings = !s.show_settings }
-        .NewSession => { s.messages.clear(); s.composer.set("") }
-        .Quit => cmds.quit()
+        .NewSession => { s.messages.clear(); s.composer.set(""); s.history.clear(); s.stream_open = false }
+        .Quit => {
+            if s.pending_permissions.len() > 0u64 {
+                answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "window closed".clone() })
+            }
+            cmds.quit()
+        }
     }
     move cmds
 }
 
-fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs } {
+fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let root = core.config_home()
     let config = core.load_config_at(root) catch { _ => core.default_config() }
     let models: Vec<str> = []
@@ -216,30 +406,72 @@ fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs } {
     let workspace = std.path.resolve(".") catch { _ => "." }
     let sessions = core.list_session_ids_at(root, workspace) catch { _ => [] }
     if models.len() == 0u64 { models.push("No model configured".clone()) }
-    DesktopState { workspace, models: move models, sessions: sessions.clone() }
+    let now = std.sys.Clock.now()
+    DesktopState { workspace, models: move models, sessions: sessions.clone(), session_id: "s$now".clone(), config_root: root.clone(), permission_mode: config.permission_mode.clone() }
 }
 
-fn run_ui(move state: DesktopState) -> u8 needs { ui.WindowHost, core.ModelProvider, core.ToolExecutor, core.PermissionBroker } {
-    ui.run("Astracode", 980.0, 680.0, move state, draw, on)
+fn run_ui(move state: DesktopState, move perm: PermissionUi) -> u8
+    needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let req_ch = std.sync.Channel.new<AgentRequest>(8u64)
+    let req_sink = req_ch.sink()
+    let ui_ch = std.sync.Channel.new<Msg>(64u64)
+    let ui_sink = ui_ch.sink()
+    scope {
+        let worker = fork {
+            desktop_agent_worker(req_ch, ui_sink)
+        }
+        let rc = ui.run("Astracode", 980.0, 680.0, move state, draw, { mut s, move msg, move cmds =>
+            on(mut s, move msg, move cmds, req_sink, ui_ch, perm)
+        })
+        std.sync.Sink.release(move req_sink)
+        let _ = std.tasks.Task.join(move worker)
+        std.sync.Sink.release(move ui_sink)
+        let PermissionUi { requests: perm_requests, response_sink: perm_response_sink } = move perm
+        std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(ui_ch)
+        std.sync.Sink.release(move perm_response_sink)
+        std.sync.Channel.close(perm_requests)
+        let _ = std.sync.Channel.into_vec(move req_ch)
+        let _ = std.sync.Channel.into_vec(move ui_ch)
+        let _ = std.sync.Channel.into_vec(move perm_requests)
+        rc
+    }
 }
 
 fn launch_with_model(move state: DesktopState, provider: core.ProviderConfig, api_key: str) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, ui.WindowHost }
 {
-    let policy = core.PermissionPolicy { mode: "auto" }
+    let policy = core.PermissionPolicy { mode: state.permission_mode.clone() }
+    let permission_requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let permission_responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let permission_request_sink = permission_requests.sink()
+    let permission_response_sink = permission_responses.sink()
+    let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
     if provider.kind == "anthropic" {
-        provide { core.HostTools, core.PolicyPermissions(policy), core.AnthropicProvider(provider, api_key) } {
-            run_ui(move state)
+        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.AnthropicProvider(provider, api_key) } {
+            run_ui(move state, move perm)
         }
     } else if provider.kind == "gemini" {
-        provide { core.HostTools, core.PolicyPermissions(policy), core.GeminiProvider(provider, api_key) } {
-            run_ui(move state)
+        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.GeminiProvider(provider, api_key) } {
+            run_ui(move state, move perm)
         }
     } else {
-        provide { core.HostTools, core.PolicyPermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
-            run_ui(move state)
+        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.OpenAiCompatibleProvider(provider, api_key) } {
+            run_ui(move state, move perm)
         }
     }
+}
+
+fn readonly_permission_ui() -> (PermissionUi, std.sync.Shared<std.sync.Mutex<core.PermissionChannelEnds>>) {
+    let requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let request_sink = requests.sink()
+    let response_sink = responses.sink()
+    let perm = PermissionUi { requests: move requests, response_sink: response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(request_sink, move responses))
+    (move perm, move ends)
 }
 
 pub fn main() -> u8 {
@@ -255,8 +487,9 @@ pub fn main() -> u8 {
         }
         if selected is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
-            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
-                return run_ui(move state)
+            let parts = readonly_permission_ui()
+            provide { core.HostTools, core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_ui(move state, move parts.0)
             }
         }
         let .Ok((provider0, model0)) = selected else { return 2u8 }
@@ -267,8 +500,9 @@ pub fn main() -> u8 {
         let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider)?) } catch { err => .Err(err) }
         if key_result is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
-            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
-                return run_ui(move state)
+            let parts = readonly_permission_ui()
+            provide { core.HostTools, core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_ui(move state, move parts.0)
             }
         }
         let .Ok(api_key) = key_result else { return 2u8 }

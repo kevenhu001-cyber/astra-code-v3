@@ -9,18 +9,23 @@ struct TuiState {
     stream_open: bool = false
     tick: u64 = 0
     scroll: u32 = 0
+    session_id: str = ""
+    history: Vec<core.ChatMessage> = []
 }
 
 struct AgentRequest {
     prompt: str = ""
     model_id: str = ""
     workspace: str = "."
+    session_id: str = ""
+    config_root: str = ""
+    messages: Vec<core.ChatMessage> = []
 }
 
 enum Msg {
     Stream { text: str }
     Line { text: str }
-    Done { text: str, input_tokens: u64, output_tokens: u64 }
+    Done { text: str, input_tokens: u64, output_tokens: u64, messages: Vec<core.ChatMessage> }
     Failed { text: str }
     NewSession
     Quit
@@ -39,7 +44,7 @@ priv fn agent_worker(
     req_ch: std.sync.Channel<AgentRequest>,
     ui_sink: std.sync.Sink<Msg>,
     waker: terminal.Waker,
-) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, terminal.TermWakeSys, std.tasks.Tasks } {
+) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs } {
     loop {
         let req = req_ch.recv() catch {
             std.sync.ChannelClosed { .. } => break,
@@ -84,7 +89,7 @@ priv fn agent_worker(
                 std.sync.Sink.release(move forward_sink)
             }
             let result: std.Result<core.AgentRunResult, core.AgentError> = try {
-                .Ok(core.run_agent(req.workspace, req.model_id, [core.ChatMessage.user(req.prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16 }, event_sink)?)
+                .Ok(core.run_agent(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16 }, event_sink)?)
             } catch {
                 err => .Err(err),
             }
@@ -102,7 +107,12 @@ priv fn agent_worker(
                     "".clone()
                 }
                 let usage = result.usage
-                let _ = ui_sink.send(Msg.Done { text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens })
+                let session = core.Session {
+                    id: req.session_id.clone(), workspace: req.workspace.clone(), title: req.prompt.clone(), model: req.model_id.clone(),
+                    messages: result.messages.clone(), total_usage: usage.clone(),
+                }
+                let _ = try { core.save_session_at(req.config_root, session)? } catch { core.StoreError { .. } => () }
+                let _ = ui_sink.send(Msg.Done { text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, messages: result.messages.clone() })
             },
             .Err(err) => {
                 let _ = ui_sink.send(Msg.Failed { text: agent_error_text(err) })
@@ -112,7 +122,7 @@ priv fn agent_worker(
     }
 }
 
-priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) {
+priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) needs { std.sys.Env } {
     let prompt = s.input.text().trim()
     if prompt.is_empty() || s.running { return }
     if prompt == "/new" {
@@ -120,13 +130,19 @@ priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) {
         s.input.set_text("")
         return
     }
-    let req = AgentRequest { prompt: prompt.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone() }
+    s.history.push(core.ChatMessage.user(prompt.clone()))
+    let root = core.config_home()
+    let req = AgentRequest {
+        prompt: prompt.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone(),
+        session_id: s.session_id.clone(), config_root: root, messages: s.history.clone(),
+    }
     if req_sink.try_send(move req) is .Ok(_) {
         s.running = true
         s.stream_open = false
         s.messages.push("› $prompt")
         s.input.set_text("")
     } else {
+        let _ = try { s.history.pop()? } catch { std.NotFound {} => core.ChatMessage.user("") }
         s.messages.push("error: agent queue is full".clone())
     }
 }
@@ -195,7 +211,8 @@ priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
             .Redraw
         },
         .Line { text } => { s.messages.push(text); .Redraw },
-        .Done { text, input_tokens, output_tokens } => {
+        .Done { text, input_tokens, output_tokens, messages } => {
+            s.history = messages.clone()
             if text.len() > 0u64 {
                 if s.stream_open && s.messages.len() > 0u64 {
                     s.messages[s.messages.len() - 1u64] = "✻ $text"
@@ -214,7 +231,7 @@ priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
     }
 }
 
-priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>) -> tui.Action {
+priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>) -> tui.Action needs { std.sys.Env } {
     if ev is terminal.Event.Key { code, mods, kind } {
         if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') { return .Quit }
         if kind != terminal.KEY_RELEASE {
@@ -229,7 +246,7 @@ priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.s
     .None
 }
 
-priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs } {
+priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let root = core.config_home()
     let config = core.load_config_at(root) catch { _ => core.default_config() }
     let workspace = std.path.resolve(".") catch { _ => "." }
@@ -240,11 +257,12 @@ priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs } {
     } else {
         "no model configured".clone()
     }
-    TuiState { workspace, model_id: model }
+    let now = std.sys.Clock.now()
+    TuiState { workspace, model_id: model, session_id: "s$now".clone() }
 }
 
 priv fn run_tui(mut state: TuiState) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
 {
     let config = tui.RunConfig { title: "Astracode", tick_ms: 80u64 }
     let rt = tui.Runtime.new<Msg>(100u16, 32u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)

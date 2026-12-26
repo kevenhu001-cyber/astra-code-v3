@@ -51,8 +51,8 @@
 
 - [x] done 权限策略层：readonly/default/auto/always-approve、allow/deny 列表
 - [x] done 默认只读工具自动允许，写操作默认需要审批
-- [x] partial CLI 交互式审批（once/session/deny；TUI/Desktop 待实现）
-- [ ] todo 审批会话记忆细粒度规则
+- [x] partial 交互式审批（CLI once/session/deny；Desktop Allow once/Always/Reject 已实测；TUI 待接入）
+- [x] partial 审批会话记忆（Desktop/ChannelPermissions 按工具名记忆 Always；细粒度路径/命令规则待实现）
 - [ ] todo 沙箱隔离
 - [ ] todo 操作审计日志
 - [ ] todo 密钥零化与系统凭据后端
@@ -65,7 +65,7 @@
 - [x] done CLI 实时流式事件渲染（本地协议集成通过）
 - [ ] todo 原版完整 CLI 参数兼容层
 - [ ] todo TUI 全屏交互界面
-- [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换；仍需多轮视觉/交互打磨）
+- [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换、异步流式、权限审批卡；仍需多轮视觉/交互打磨）
 - [ ] todo 深色/浅色主题、动画、设置页、Diff 面板、终端面板
 
 ## 原版命令迁移（首批清单）
@@ -77,7 +77,7 @@
 
 ## 测试、发行与证据
 
-- [x] done Blood core 单元测试（12 个当前通过）
+- [x] done Blood core 单元测试（16 个当前通过）
 - [x] done Linux CLI 编译与 smoke test（version/doctor/configure/models/sessions）
 - [ ] partial 真实模型 API 端到端测试（三种协议本地集成与桌面端到端已通过；真实商业 API key 尚未配置/验证）
 - [ ] todo TUI/Desktop headless + GUI 测试

@@ -57,3 +57,14 @@
 - 在 Konsole 中真实输入 `write hello`，本地 OpenAI-compatible 协议服务器驱动共享核心；`write_file` 成功写入工作区，界面展示工具事件、最终回答和 token 统计。
 - 证据：`evidence/tui-initial.png`、`evidence/tui-agent-run.png`。
 - 已按 OpenCode 参考加入首轮体验增强方向：多行 composer、运行 spinner、工具时间线；后续继续实现三阶段权限审批、diff 视图、命令面板和更丰富的 motion/状态反馈。
+
+
+### 桌面异步流式与真实权限审批验证（2026-12-27）
+
+- 桌面端改为请求 Channel + 后台 Agent worker + UI Channel + timer pump 的 actor 架构；发送后 UI 保持可交互，工具事件与最终答复异步进入界面。
+- 桌面/TUI 共享多轮对话历史结构，Agent 完成后保存会话 JSON；桌面端已验证真实写入与持久化。
+- 新增 `core.ChannelPermissions`：Agent worker 通过权限请求 Channel 阻塞等待 UI 决策；支持 Allow once / Always allow（session 记忆）/ Reject。
+- Linux GUI 实测：输入 `write hello` 后出现原生权限审批卡，展示工具名与参数；点击 Allow once 后 `write_file` 真实写入 `/tmp/astra-perm-test/hello.txt`，UI 显示工具完成、最终答复和 token 统计。
+- 证据：`evidence/desktop-permission-prompt.png`、`evidence/desktop-permission-approved.png`。
+- 验证：`blood test core` 16/16、`blood test tuiapp` 1/1、`blood check desktop`、`blood check cli` 通过。
+- 当前限制：TUI 权限审批尚未接入 ChannelPermissions；桌面权限卡还不是完全 Codex/OpenCode 式 modal，reject 反馈理由输入、diff 审查和终端面板仍未实现。
