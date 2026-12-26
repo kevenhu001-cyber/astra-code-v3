@@ -11,7 +11,7 @@ fn out_ignore(s: str) needs { std.sys.Stdio } {
 }
 
 fn help_text() -> str {
-    "Astracode 2.0 (Blood rewrite)\n\nUsage:\n  astracode [options] <prompt>\n  astracode -p <prompt> [--model ID] [--cwd DIR] [--always-approve]\n  astracode configure\n  astracode models\n  astracode sessions [--cwd DIR]\n  astracode sessions fork SESSION_ID [NEW_ID] [--cwd DIR]\n  astracode sessions rewind SESSION_ID KEEP_MESSAGES [--cwd DIR]\n  astracode doctor\n  astracode version [--json]\n\nCore options:\n  -p, --print <prompt>       Run one autonomous coding prompt\n  -m, --model <id>           Override configured default model\n      --cwd <dir>            Workspace directory\n      --always-approve       Approve host tools without prompting\n      --readonly             Deny write, shell and git tools\n  -h, --help                 Show help\n"
+    "Astracode 2.0 (Blood rewrite)\n\nUsage:\n  astracode [options] <prompt>\n  astracode -p <prompt> [--model ID] [--cwd DIR] [--always-approve]\n  astracode configure\n  astracode models\n  astracode sessions [--cwd DIR]\n  astracode sessions fork SESSION_ID [NEW_ID] [--cwd DIR]\n  astracode sessions rewind SESSION_ID KEEP_MESSAGES [--cwd DIR]\n  astracode doctor\n  astracode version [--json]\n  astracode completions bash|zsh|fish\n\nCore options:\n  -p, --print <prompt>       Run one autonomous coding prompt\n  -m, --model <id>           Override configured default model\n      --cwd <dir>            Workspace directory\n      --always-approve       Approve host tools without prompting\n      --readonly             Deny write, shell and git tools\n  -h, --help                 Show help\n"
 }
 
 fn arg_value(args: Vec<str>, flag: str) -> str {
@@ -633,6 +633,24 @@ fn mcp_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     2u8
 }
 
+
+fn completions_command(shell: str) -> u8 needs { std.sys.Stdio } {
+    if shell == "bash" {
+        out_ignore("complete -W 'agent inspect doctor configure mcp plugin memory models sessions usage setup share wrap export trace update version completions worktree disk-usage workspace dashboard providers sync-models' astracode\n")
+        return 0u8
+    }
+    if shell == "zsh" {
+        out_ignore("#compdef astracode\n_arguments '1:command:(agent inspect doctor configure mcp plugin memory models sessions usage setup share wrap export trace update version completions worktree disk-usage workspace dashboard providers sync-models)'\n")
+        return 0u8
+    }
+    if shell == "fish" {
+        out_ignore("complete -c astracode -f -a 'agent inspect doctor configure mcp plugin memory models sessions usage setup share wrap export trace update version completions worktree disk-usage workspace dashboard providers sync-models'\n")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("astracode: usage: astracode completions bash|zsh|fish")
+    2u8
+}
+
 fn doctor_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let root = core.config_home()
     let config_path = core.config_path_at(root)
@@ -662,6 +680,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
         return 0u8
     }
     if command == "doctor" { return doctor_command() }
+    if command == "completions" { return completions_command(if args.len() > 1u64 { args[1] } else { "" }) }
     if command == "inspect" {
         let cwd = arg_value(args, "--cwd")
         return inspect_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }), has_flag(args, "--json"))
