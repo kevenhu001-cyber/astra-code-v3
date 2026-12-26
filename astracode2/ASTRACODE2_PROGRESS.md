@@ -133,3 +133,12 @@
 - Steering GUI 实测：slow run 中输入 `steered note` 并点击 Steer，第二次 provider 请求的用户文本为 `slow write hello steered note`，权限批准后文件真实写入。证据：`evidence/desktop-steering/`。
 - 验证：`blood test core` 27/27、`blood test tuiapp` 1/1、`blood check cli/tuiapp/desktop` 全部通过。
 - 当前限制：models.dev Anthropic/Google sync 尚未实测；usage/export 仅 CLI 基础形态；桌面模型/供应商管理页、交互式 PTY 终端仍未完成。
+
+
+### 子 Agent 与并行只读工具调用（2026-12-27）
+
+- 新增 `spawn_agent` 工具：父 Agent 可启动有界子 Agent；子 Agent 使用当前动态 provider router、权限 broker、项目指令和宿主工具，独立执行消息/turns/token usage，并把最终文本、轮数、消息数作为结构化 JSON 返回。深度受限，嵌套递归编排明确拒绝。
+- 新增 `parallel_tools` 工具：最多 8 个 `read_file`/`list_dir`/`search_files`/`list_skills` 只读调用经 `std.tasks.for_n_bounded` 真实并发执行，按原顺序合并结果；mutating/shell/git/subagent 仍走串行权限路径。
+- 单元验证：MemFs 下 subagent 完整运行并返回 `subagent done`；parallel read_file 保序包含两个文件内容。核心 29/29 通过。
+- CLI+OpenAI-compatible 协议集成：mock 真实发起 `parallel_tools` 后，session 工具结果包含 `seed` 文件内容和目录列表；`spawn_agent` 后返回 `final_text=hello done`、`turns=2`、`messages=4`。证据：`evidence/parallel-subagent/`。
+- 当前限制：这只是显式工具形式的并行/委派，尚不会在模型一次返回多个工具调用时自动并行；子 Agent 不能并行 fan-out，也不能继续递归 spawn。

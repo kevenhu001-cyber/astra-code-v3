@@ -259,6 +259,145 @@ fn git_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Pr
     }
 }
 
+
+fn final_assistant_text(messages: Vec<ChatMessage>) -> str {
+    let i = messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        if messages[i].role == "assistant" && !messages[i].content.is_empty() {
+            return messages[i].content.clone()
+        }
+    }
+    ""
+}
+
+/// Runs a bounded child agent through the currently active provider,
+/// permission broker, and a nested configured host-tool layer. The depth cap
+/// prevents uncontrolled recursive agent expansion while still allowing a
+/// parent agent to delegate implementation or research subtasks.
+fn spawn_agent_tool(args: view std.json.Value, workspace: str, config_root: str, depth: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, core.ModelProvider, core.PermissionBroker }
+    fails { ToolError }
+{
+    if depth >= 2u64 {
+        fail tool_error("maximum subagent depth reached", "spawn_agent", false, true)
+    }
+    let prompt = required_arg(args, "prompt", "spawn_agent")?
+    let max_turns = optional_u64(args, "max_turns", 12u64).to_u32()
+    let config = load_config_at(config_root) catch { _ => default_config() }
+    let model = optional_arg(args, "model")
+    let model = if model.is_empty() { config.default_model.clone() } else { model }
+    if model.is_empty() {
+        fail tool_error("spawn_agent requires a model argument or configured default_model", "spawn_agent")
+    }
+    let system_prompt = compose_system_prompt(workspace, config_root, "")
+    let events = std.sync.Channel.unbounded<AgentEvent>()
+    let sink = events.sink()
+    let outcome: std.Result<AgentRunResult, AgentError> = provide { SubagentHostTools(config_root.clone()) } {
+        try {
+            .Ok(run_agent(
+                workspace,
+                model,
+                [ChatMessage.user(prompt)],
+                AgentRunOptions { tools: host_tool_specs(), max_turns, system_prompt },
+                sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close(events)
+    let _ = std.sync.Channel.into_vec(move events)
+    match outcome {
+        .Ok(result) => {
+            let o = jobject()
+            jput_bool(mut o, "ok", true)
+            jput_str(mut o, "final_text", final_assistant_text(result.messages))
+            jput_str(mut o, "finish_reason", result.finish_reason)
+            jput_u64(mut o, "turns", result.turns)
+            jput_u64(mut o, "input_tokens", result.usage.input_tokens)
+            jput_u64(mut o, "output_tokens", result.usage.output_tokens)
+            jput_u64(mut o, "messages", result.messages.len())
+            jencode(jdone(move o))
+        },
+        .Err(err) => fail tool_error("subagent failed: ${agent_error_brief(err)}", "spawn_agent", false, true),
+    }
+}
+
+fn agent_error_brief(err: AgentError) -> str {
+    match err {
+        AgentError.Provider { error } => error.message.clone(),
+        AgentError.Tool { error } => error.message.clone(),
+        AgentError.Invalid { message } => message.clone(),
+        AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+
+struct ParallelToolPiece {
+    name: str = "",
+    output: str = "",
+    is_error: bool = false,
+}
+
+fn parallel_tool_readonly(name: str) -> bool {
+    name == "read_file" || name == "list_dir" || name == "search_files" || name == "list_skills"
+}
+
+/// Executes independent read-only host tools concurrently. Write, shell, git,
+/// patch, skill-loading and subagent calls remain serialized through their
+/// normal permission-aware paths because they can mutate state or block on UX.
+fn parallel_tools_tool(args: view std.json.Value, workspace: str, config_root: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { ToolError }
+{
+    let list = args.get_view("calls")
+    if list is .None { fail tool_error("missing required array argument: calls", "parallel_tools") }
+    let .Some(calls_value) = list else { fail tool_error("missing calls", "parallel_tools") }
+    let calls: Vec<ToolCall> = []
+    if !(calls_value is std.json.Value.List { .. }) {
+        fail tool_error("calls must be an array", "parallel_tools")
+    }
+    for i in 0..calls_value.len() {
+        if calls_value.at_view(i) is .Some(item) {
+            let name = value_str_at(item, "name") ?? ""
+            if !parallel_tool_readonly(name) {
+                fail tool_error("parallel_tools only allows read_file, list_dir, search_files and list_skills", "parallel_tools", true)
+            }
+            let arguments = if item.get_view("arguments") is .Some(value) {
+                if value.as_str() is .Some(text) { text.clone() } else { jencode(value.to_owned()) }
+            } else {
+                "{}".clone()
+            }
+            calls.push(ToolCall { id: "parallel-$i", name, arguments_json: arguments })
+        }
+    }
+    if calls.len() == 0u64 { fail tool_error("calls must not be empty", "parallel_tools") }
+    if calls.len() > 8u64 { fail tool_error("parallel_tools accepts at most 8 calls", "parallel_tools") }
+    let pieces = std.tasks.for_n_bounded<ParallelToolPiece>(calls.len(), 4u64, |i| -> ParallelToolPiece {
+        let call = calls[i].clone()
+        let output: std.Result<str, ToolError> = try {
+            .Ok(execute_host_tool(call, workspace, config_root)?)
+        } catch {
+            err => .Err(err),
+        }
+        match output {
+            .Ok(text) => ParallelToolPiece { name: call.name.clone(), output: text, is_error: false },
+            .Err(err) => ParallelToolPiece { name: call.name.clone(), output: err.message.clone(), is_error: true },
+        }
+    })
+    let items = std.buf.new<std.json.Value>()
+    for piece in pieces {
+        let o = jobject()
+        jput_str(mut o, "name", piece.name)
+        jput_bool(mut o, "is_error", piece.is_error)
+        jput_str(mut o, "output", piece.output)
+        std.buf.push(mut items, jdone(move o))
+    }
+    jencode(jlist(move items))
+}
+
 pub fn execute_host_tool(call: ToolCall, workspace: str, config_root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     let args = parse_tool_args(call)?
     if call.name == "read_file" {
@@ -292,9 +431,23 @@ pub layer HostTools: ToolExecutor needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-pub layer ConfiguredHostTools(config_root: str): ToolExecutor needs { std.sys.Fs, std.sys.Process } {
+pub layer SubagentHostTools(config_root: str): ToolExecutor needs { std.sys.Fs, std.sys.Process } {
     fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
         execute_host_tool(call, workspace, config_root)?
+    }
+}
+
+pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, core.ModelProvider, core.PermissionBroker } {
+    fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
+        if call.name == "parallel_tools" {
+            let args = parse_tool_args(call)?
+            parallel_tools_tool(args, workspace, config_root)?
+        } else if call.name == "spawn_agent" {
+            let args = parse_tool_args(call)?
+            spawn_agent_tool(args, workspace, config_root, depth)?
+        } else {
+            execute_host_tool(call, workspace, config_root)?
+        }
     }
 }
 
@@ -314,6 +467,8 @@ pub fn host_tool_specs() -> Vec<ToolSpec> {
         tool_spec("git", "Run git in the workspace with an argument vector.", "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"args\"]}"),
         tool_spec("list_skills", "List project and user skills available to this workspace.", "{\"type\":\"object\",\"properties\":{}}"),
         tool_spec("use_skill", "Load the full instructions for a named skill before performing its workflow.", "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"),
+        tool_spec("parallel_tools", "Run up to 8 independent read-only workspace queries concurrently. Calls contain name and arguments; use for parallel file reads/searches/listing.", "{\"type\":\"object\",\"properties\":{\"calls\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"calls\"]}"),
+        tool_spec("spawn_agent", "Run a bounded subagent with its own prompt and tool access, then receive its final result. Use for separable research or implementation subtasks.", "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"prompt\"]}"),
     ]
 }
 
@@ -359,5 +514,39 @@ test "configured host tools expose project skills" {
         assert listed.contains("review carefully")
         let used = execute_host_tool(ToolCall { id: "2", name: "use_skill", arguments_json: "{\"name\":\"review\"}" }, "/repo", "/homeastra")?
         assert used.contains("Review step by step.")
+    }
+}
+
+pub layer SubagentTestProvider: ModelProvider {
+    fn complete(_request: CompletionRequest, _sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        CompletionResult {
+            message: ChatMessage.assistant("subagent done", []),
+            usage: Usage { input_tokens: 2, output_tokens: 1 },
+            finish_reason: "stop",
+        }
+    }
+}
+
+test "configured host tools can spawn a bounded subagent" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
+        std.sys.Fs.make_dir_all("/homeastra")?
+        let config = AstraConfig { default_model: "test-model" }
+        save_config_at("/homeastra", config)?
+        let output = ToolExecutor.execute(ToolCall { id: "sub1", name: "spawn_agent", arguments_json: "{\"prompt\":\"do delegated work\",\"max_turns\":2}" }, "/repo")?
+        assert output.contains("\"ok\":true")
+        assert output.contains("subagent done")
+        assert output.contains("\"turns\":1")
+    }
+}
+
+test "configured host tools execute read-only calls concurrently" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.txt", "alpha")?
+        std.sys.write_text("/repo/b.txt", "beta")?
+        let output = ToolExecutor.execute(ToolCall { id: "p1", name: "parallel_tools", arguments_json: "{\"calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}},{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.txt\"}}]}" }, "/repo")?
+        assert output.contains("alpha")
+        assert output.contains("beta")
+        assert output.find("alpha")? < output.find("beta")?
     }
 }

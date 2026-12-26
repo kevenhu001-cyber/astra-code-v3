@@ -1,0 +1,51 @@
+{
+  "id": "00000c9db50f4f63",
+  "workspace": "/tmp/astra-parallel-test",
+  "title": "parallel test",
+  "model": "mock-model",
+  "created_at": "13871487078243",
+  "updated_at": "13871487078243",
+  "messages": [
+    {
+      "role": "user",
+      "content": "parallel test",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": [
+        {
+          "id": "call1",
+          "name": "parallel_tools",
+          "arguments_json": "{\"calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"hello.txt\"}},{\"name\":\"list_dir\",\"arguments\":{\"path\":\".\"}}]}"
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "[{\"name\":\"read_file\",\"is_error\":false,\"output\":\"seed\\n\"},{\"name\":\"list_dir\",\"is_error\":false,\"output\":\"[{\\\"name\\\":\\\"hello.txt\\\",\\\"kind\\\":\\\"file\\\",\\\"hidden\\\":false}]\"}]",
+      "name": "parallel_tools",
+      "tool_call_id": "call1",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "hello done",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    }
+  ],
+  "total_usage": {
+    "input_tokens": 30,
+    "output_tokens": 9,
+    "reasoning_tokens": 0,
+    "cached_input_tokens": 0,
+    "cost_usd": 0.0
+  }
+}

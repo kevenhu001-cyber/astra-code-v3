@@ -241,7 +241,7 @@ fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: 
         resumed_created = resumed.created_at.clone()
     }
     let outcome: std.Result<core.AgentRunResult, core.AgentError> =
-        provide { core.ConfiguredHostTools(root), InteractivePermissions(policy), core.RouterProvider(resolved_config) } {
+        provide { core.ConfiguredHostTools(root, 0u64), InteractivePermissions(policy), core.RouterProvider(resolved_config) } {
             invoke_agent(prompt, model_id, workspace, input_cost, output_cost, system_prompt, model0.context_window, move prior_messages, prior_usage)
         }
     match outcome {

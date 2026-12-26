@@ -473,7 +473,7 @@ priv fn launch_with_router(mut state: TuiState, move config: core.AstraConfig) -
     let permission_response_sink = permission_responses.sink()
     let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
     let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
-    provide { core.ConfiguredHostTools(core.config_home()), core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
+    provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
         run_tui(mut state, move perm)
     }
 }
@@ -502,7 +502,7 @@ pub fn main() -> u8 {
         if selected is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
             let parts = readonly_permission_ui()
-            provide { core.ConfiguredHostTools(core.config_home()), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+            provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
                 return run_tui(mut state, move parts.0)
             }
         }
@@ -515,7 +515,7 @@ pub fn main() -> u8 {
         if key_result is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
             let parts = readonly_permission_ui()
-            provide { core.ConfiguredHostTools(core.config_home()), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+            provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
                 return run_tui(mut state, move parts.0)
             }
         }
