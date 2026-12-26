@@ -144,3 +144,12 @@
 - 当前限制：这只是显式工具形式的并行/委派，尚不会在模型一次返回多个工具调用时自动并行；子 Agent 不能并行 fan-out，也不能继续递归 spawn。
 
 - 安全审计第一阶段：ConfiguredHostTools 对宿主工具成功/失败调用写入 `$ASTRACODE_HOME/audit.jsonl`；`parallel_tools` 内部只读子调用也逐条记录。审计只保留参数长度与 FNV-1a 摘要，避免把写入内容、shell 命令或密钥复制进日志。核心仍为 29/29 通过，CLI/Desktop/TUI 均 check 通过。
+
+
+### Streamable HTTP MCP 第一阶段（2026-12-27）
+
+- 新增 `McpServerConfig`、CLI `mcp list/add/remove`、Agent 工具 `mcp_list_servers`/`mcp_list_tools`/`mcp_call_tool`。
+- MCP 传输为真实 Streamable HTTP JSON-RPC：initialize → notifications/initialized → tools/list 或 tools/call；支持 `mcp-session-id` 传播、JSON 或一次性 SSE `data:` 响应、响应大小上限、可选 bearer token 环境变量。
+- 真实本地 MCP mock 集成验证：`tools/list` 返回 echo 工具 schema；`tools/call` 请求体包含 `name=echo` 与嵌套 arguments，响应为 `echo:hello mcp`。证据：`evidence/mcp-http/`。
+- 限制明确：stdio MCP 尚不支持；每次工具调用是短生命周期 HTTP MCP 交换而非持久连接；MCP 工具尚未自动展开为 `server__tool` 命名空间，也没有独立权限策略。
+- 回归：core 30/30，CLI/Desktop/TUI check 全部通过。

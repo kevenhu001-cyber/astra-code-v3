@@ -1,0 +1,223 @@
+namespace core
+
+fn mcp_tool_error(message: str, tool: str) -> ToolError {
+    tool_error(message, tool, false, true)
+}
+
+fn jsonrpc_request(id: u64, method: str, params_json: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":"
+    out.push(json_quote(method))
+    out.push(",\"params\":")
+    out.push(params_json)
+    out.push("}")
+    out
+}
+
+fn jsonrpc_notification(method: str, params_json: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"method\":"
+    out.push(json_quote(method))
+    out.push(",\"params\":")
+    out.push(params_json)
+    out.push("}")
+    out
+}
+
+fn mcp_initialize_json() -> str {
+    "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"astracode\",\"version\":\"0.1.0\"}}"
+}
+
+/// Extracts the last complete SSE `data:` payload. Streamable HTTP MCP servers
+/// may return either plain JSON or a one-shot event stream for a request.
+pub fn mcp_response_json(text: str) -> str {
+    if !text.contains("data:") {
+        return text.clone()
+    }
+    let latest = ""
+    let line_start = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let line = text[line_start..i].clone()
+            if line.starts_with("data:") {
+                let data = line[5..line.len()].clone()
+                if data.starts_with(" ") { latest = data[1..data.len()].clone() } else { latest = data }
+            }
+            line_start = i + 1u64
+        }
+    }
+    if line_start < text.len() {
+        let line = text[line_start..text.len()].clone()
+        if line.starts_with("data:") {
+            let data = line[5..line.len()].clone()
+            if data.starts_with(" ") { latest = data[1..data.len()].clone() } else { latest = data }
+        }
+    }
+    if latest.is_empty() { text.clone() } else { latest }
+}
+
+fn mcp_error_message(value: view std.json.Value, fallback: str) -> str {
+    if value.get_view("error") is .Some(err) {
+        if err.get_view("message") is .Some(message) {
+            if message.as_str() is .Some(text) { return text.clone() }
+        }
+    }
+    fallback.clone()
+}
+
+
+fn valid_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads an environment variable through a child process because `std.sys.Env`
+/// is intentionally non-shareable and cannot be forwarded through the
+/// shareable tool-executor service used by concurrent workers.
+fn process_env_var(name: str) -> str needs { std.sys.Process } {
+    if !valid_env_name(name) { return "" }
+    let cmd = if std.os.target_os() == 2u8 {
+        std.sys.Command.win_shell("cmd.exe", "set")
+    } else {
+        std.sys.command("/usr/bin/env")
+    }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    let line_start = 0u64
+    for i in 0..out.stdout.len() {
+        if out.stdout.byte(i) == '\n' {
+            let line = out.stdout[line_start..i]
+            if line.len() > name.len() && line[0..name.len()] == name && line.byte(name.len()) == '=' {
+                return line[name.len() + 1u64..line.len()].clone()
+            }
+            line_start = i + 1u64
+        }
+    }
+    if line_start < out.stdout.len() {
+        let line = out.stdout[line_start..out.stdout.len()]
+        if line.len() > name.len() && line[0..name.len()] == name && line.byte(name.len()) == '=' {
+            return line[name.len() + 1u64..line.len()].clone()
+        }
+    }
+    ""
+}
+
+fn mcp_post(server: McpServerConfig, body: str, session_id: str) -> (str, str) needs { std.sys.Process, http.Client } fails { ToolError } {
+    if server.kind != "http" && server.kind != "streamable-http" {
+        fail mcp_tool_error("MCP server '${server.id}' uses unsupported stdio transport in this build; configure a streamable HTTP endpoint", "mcp")
+    }
+    if server.url.is_empty() {
+        fail mcp_tool_error("MCP server '${server.id}' has no URL", "mcp")
+    }
+    let headers: Vec<(str, str)> = [
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+    ]
+    if !session_id.is_empty() {
+        headers.push(("mcp-session-id", session_id.clone()))
+    }
+    let options = http.RequestOptions {
+        headers: move headers,
+        max_response_bytes: .Some(4000000u64),
+    }
+    if !server.token_env.is_empty() {
+        let token = process_env_var(server.token_env)
+        if !token.is_empty() {
+            options.bearer = .Some(token)
+        }
+    }
+    let response = http.Client.post(server.url, http.ClientBody.Json { data: body.clone() }, options) catch {
+        e => fail mcp_tool_error("MCP HTTP request failed for '${server.id}': $e", "mcp"),
+    }
+    if response.status == 202u16 || response.status == 204u16 {
+        return ("", response.headers.get("mcp-session-id") ?? session_id.clone())
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail mcp_tool_error("MCP server '${server.id}' returned HTTP ${response.status}", "mcp")
+    }
+    let text = response.text() catch {
+        _ => fail mcp_tool_error("MCP server '${server.id}' returned non-UTF-8 response", "mcp"),
+    }
+    (mcp_response_json(text), response.headers.get("mcp-session-id") ?? session_id.clone())
+}
+
+fn mcp_check_response(text: str, tool: str) -> std.json.Value fails { ToolError } {
+    let value = std.json.Value.parse(text) catch {
+        e => fail mcp_tool_error("MCP returned malformed JSON: $e", tool),
+    }
+    if value.get_view("error") is .Some(_) {
+        fail mcp_tool_error(mcp_error_message(value, "MCP JSON-RPC error"), tool)
+    }
+    if value.get_view("result") is .Some(result) {
+        return result.to_owned()
+    }
+    fail mcp_tool_error("MCP response did not contain a result", tool)
+}
+
+/// Performs a complete short-lived Streamable HTTP MCP exchange: initialize,
+/// send `notifications/initialized`, run one JSON-RPC method, and return the
+/// method result. This is intentionally stateless at the tool boundary until
+/// the long-lived process/session manager lands.
+pub fn mcp_http_rpc(server: McpServerConfig, method: str, params_json: str, tool: str) -> str needs { std.sys.Process, http.Client } fails { ToolError } {
+    let init_body = jsonrpc_request(1u64, "initialize", mcp_initialize_json())
+    let (init_text, session_id) = mcp_post(server.clone(), init_body, "")?
+    let _ = mcp_check_response(init_text, tool)?
+    let notice = jsonrpc_notification("notifications/initialized", "{}")
+    let (_, session_id) = mcp_post(server.clone(), notice, session_id)?
+    let body = jsonrpc_request(2u64, method, params_json)
+    let (text, _) = mcp_post(server, body, session_id)?
+    let result = mcp_check_response(text, tool)?
+    jencode(move result)
+}
+
+pub fn find_mcp_server(config: AstraConfig, id: str) -> Option<McpServerConfig> {
+    for server in config.mcp_servers {
+        if server.id == id && server.enabled {
+            return .Some(server.clone())
+        }
+    }
+    .None
+}
+
+pub fn mcp_servers_json(config: AstraConfig) -> str {
+    let items = std.buf.new<std.json.Value>()
+    for server in config.mcp_servers {
+        let o = jobject()
+        jput_str(mut o, "id", server.id)
+        jput_str(mut o, "kind", server.kind)
+        jput_str(mut o, "url", server.url)
+        jput_str(mut o, "command", server.command)
+        jput_bool(mut o, "enabled", server.enabled)
+        std.buf.push(mut items, jdone(move o))
+    }
+    jencode(jlist(move items))
+}
+
+pub fn mcp_list_tools(config: AstraConfig, server_id: str) -> str needs { std.sys.Process, http.Client } fails { ToolError } {
+    if find_mcp_server(config, server_id) is .Some(server) {
+        mcp_http_rpc(server, "tools/list", "{}", "mcp_list_tools")?
+    } else {
+        fail mcp_tool_error("unknown or disabled MCP server: $server_id", "mcp_list_tools")
+    }
+}
+
+pub fn mcp_call_tool(config: AstraConfig, server_id: str, name: str, arguments_json: str) -> str needs { std.sys.Process, http.Client } fails { ToolError } {
+    if find_mcp_server(config, server_id) is .Some(server) {
+        let params = "{\"name\":"
+        params.push(json_quote(name))
+        params.push(",\"arguments\":")
+        params.push(arguments_json)
+        params.push("}")
+        mcp_http_rpc(server, "tools/call", params, "mcp_call_tool")?
+    } else {
+        fail mcp_tool_error("unknown or disabled MCP server: $server_id", "mcp_call_tool")
+    }
+}
+
+test "mcp extracts one shot sse json" {
+    let text = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true},\"id\":2}\n\n"
+    assert mcp_response_json(text).contains("\"ok\":true")
+    assert mcp_response_json("{\"plain\":true}") == "{\"plain\":true}"
+}

@@ -462,10 +462,28 @@ pub layer SubagentHostTools(config_root: str): ToolExecutor needs { std.sys.Fs, 
     }
 }
 
-pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, core.ModelProvider, core.PermissionBroker } {
+pub layer ConfiguredHostTools(config_root: str, depth: u64): ToolExecutor needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client, core.ModelProvider, core.PermissionBroker } {
     fn execute(call: ToolCall, workspace: str) -> str fails { ToolError } {
         let outcome: std.Result<str, ToolError> = try {
-            if call.name == "parallel_tools" {
+            if call.name == "mcp_list_servers" {
+                let config = load_config_at(config_root) catch { _ => default_config() }
+                .Ok(mcp_servers_json(config))
+            } else if call.name == "mcp_list_tools" {
+                let args = parse_tool_args(call)?
+                let config = load_config_at(config_root) catch { _ => default_config() }
+                .Ok(mcp_list_tools(config, required_arg(args, "server", "mcp_list_tools")?)?)
+            } else if call.name == "mcp_call_tool" {
+                let args = parse_tool_args(call)?
+                let config = load_config_at(config_root) catch { _ => default_config() }
+                let server = required_arg(args, "server", "mcp_call_tool")?
+                let name = required_arg(args, "name", "mcp_call_tool")?
+                let arguments = if args.get_view("arguments") is .Some(value) {
+                    if value.as_str() is .Some(text) { text.clone() } else { jencode(value.to_owned()) }
+                } else {
+                    "{}".clone()
+                }
+                .Ok(mcp_call_tool(config, server, name, arguments)?)
+            } else if call.name == "parallel_tools" {
                 let args = parse_tool_args(call)?
                 .Ok(parallel_tools_tool(args, workspace, config_root)?)
             } else if call.name == "spawn_agent" {
@@ -506,6 +524,9 @@ pub fn host_tool_specs() -> Vec<ToolSpec> {
         tool_spec("git", "Run git in the workspace with an argument vector.", "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"args\"]}"),
         tool_spec("list_skills", "List project and user skills available to this workspace.", "{\"type\":\"object\",\"properties\":{}}"),
         tool_spec("use_skill", "Load the full instructions for a named skill before performing its workflow.", "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"),
+        tool_spec("mcp_list_servers", "List configured MCP servers and their transport status.", "{\"type\":\"object\",\"properties\":{}}"),
+        tool_spec("mcp_list_tools", "List tools exposed by a configured streamable HTTP MCP server.", "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"}},\"required\":[\"server\"]}"),
+        tool_spec("mcp_call_tool", "Call a tool on a configured streamable HTTP MCP server with a JSON arguments object.", "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server\",\"name\"]}"),
         tool_spec("parallel_tools", "Run up to 8 independent read-only workspace queries concurrently. Calls contain name and arguments; use for parallel file reads/searches/listing.", "{\"type\":\"object\",\"properties\":{\"calls\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"calls\"]}"),
         tool_spec("spawn_agent", "Run a bounded subagent with its own prompt and tool access, then receive its final result. Use for separable research or implementation subtasks.", "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"prompt\"]}"),
     ]
@@ -567,7 +588,7 @@ pub layer SubagentTestProvider: ModelProvider {
 }
 
 test "configured host tools can spawn a bounded subagent" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Fixed, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
         std.sys.Fs.make_dir_all("/homeastra")?
         let config = AstraConfig { default_model: "test-model" }
         save_config_at("/homeastra", config)?
@@ -579,7 +600,7 @@ test "configured host tools can spawn a bounded subagent" {
 }
 
 test "configured host tools execute read-only calls concurrently" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Fixed, SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), SubagentTestProvider, AllowTestPermissions, ConfiguredHostTools("/homeastra", 0u64) } {
         std.sys.Fs.make_dir_all("/repo")?
         std.sys.write_text("/repo/a.txt", "alpha")?
         std.sys.write_text("/repo/b.txt", "beta")?

@@ -150,6 +150,29 @@ pub fn remove_model(move config: AstraConfig, id: str) -> AstraConfig {
     config
 }
 
+
+pub fn upsert_mcp_server(move config: AstraConfig, server: McpServerConfig) -> AstraConfig {
+    for i in 0..config.mcp_servers.len() {
+        if config.mcp_servers[i].id == server.id {
+            config.mcp_servers[i] = server.clone()
+            return config
+        }
+    }
+    config.mcp_servers.push(server.clone())
+    config
+}
+
+pub fn remove_mcp_server(move config: AstraConfig, id: str) -> AstraConfig {
+    let kept: Vec<McpServerConfig> = []
+    for server in config.mcp_servers {
+        if server.id != id {
+            kept.push(server.clone())
+        }
+    }
+    config.mcp_servers = move kept
+    config
+}
+
 test "workspace keys are stable and hex shaped" {
     assert workspace_key("/tmp/project") == workspace_key("/tmp/project")
     assert workspace_key("/tmp/project").len() == 16u64

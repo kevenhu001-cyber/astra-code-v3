@@ -537,6 +537,34 @@ fn sessions_command(workspace: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     0u8
 }
 
+
+fn mcp_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    if args.len() == 1u64 || args[1] == "list" {
+        let text = core.mcp_servers_json(config)
+        out_ignore("$text
+")
+        return 0u8
+    }
+    if args[1] == "add" && args.len() > 3u64 {
+        let server = core.McpServerConfig {
+            id: args[2].clone(),
+            kind: "http",
+            url: args[3].clone(),
+            token_env: arg_value(args, "--token-env"),
+        }
+        let updated = core.upsert_mcp_server(move config, server)
+        return save_config_report(root, updated, "saved MCP server: ${args[2]}")
+    }
+    if args[1] == "remove" && args.len() > 2u64 {
+        let updated = core.remove_mcp_server(move config, args[2])
+        return save_config_report(root, updated, "removed MCP server: ${args[2]}")
+    }
+    std.sys.Stdio.eprintln("astracode: usage: mcp list | mcp add ID URL [--token-env ENV] | mcp remove ID")
+    2u8
+}
+
 fn doctor_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let root = core.config_home()
     let config_path = core.config_path_at(root)
@@ -586,6 +614,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
         return models_command()
     }
     if command == "providers" { return providers_command(args) }
+    if command == "mcp" { return mcp_command(args) }
     if command == "sync-models" {
         let provider = if args.len() > 1u64 && !args[1].starts_with("--") { args[1] } else { "" }
         return sync_models_command(provider)

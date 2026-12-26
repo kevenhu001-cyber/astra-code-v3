@@ -44,7 +44,7 @@
 - [ ] todo 文件监听
 - [ ] todo 工作区/多项目管理
 - [ ] todo worktree 管理
-- [ ] todo MCP 客户端/服务器管理
+- [x] partial MCP 客户端/服务器管理（streamable HTTP MCP initialize/initialized/tools/list/tools/call 已真实联通；CLI 可 `mcp list/add/remove`；stdio MCP、持久会话、自动工具命名空间/权限隔离待实现）
 - [x] partial Skills、项目指令（项目/用户规则加载并注入 system prompt；`.astra`/`.agents`/Claude/Cursor skill 发现与 `list_skills`/`use_skill` 工具已实现；plugins/hooks 待实现）
 
 ## 权限、安全与审计
@@ -72,12 +72,12 @@
 
 来源：`xai-grok-pager/src/app/cli.rs` 与用户指南。目标是逐项映射或明确替代。
 
-- [ ] partial `agent`, `inspect`, `doctor`, `leader`, `configure`, `mcp`, `plugin`, `memory`, `models`, `sessions`, `usage`, `setup`, `share`, `wrap`, `export`, `trace`, `update`, `version`, `completions`, `worktree`, `disk-usage`, `workspace`, `dashboard`（已迁移 inspect/doctor/configure/models/sessions/usage/export/version 的核心形态；其余待实现）
+- [ ] partial `agent`, `inspect`, `doctor`, `leader`, `configure`, `mcp`, `plugin`, `memory`, `models`, `sessions`, `usage`, `setup`, `share`, `wrap`, `export`, `trace`, `update`, `version`, `completions`, `worktree`, `disk-usage`, `workspace`, `dashboard`（已迁移 inspect/doctor/configure/models/sessions/usage/export/version 的核心形态；其余待实现；`mcp` 已有 list/add/remove）
 - [ ] todo slash commands：`/new` `/resume` `/dashboard` `/compact` `/context` `/session-info` `/fork` `/rewind` `/edit-prompt` `/copy` `/export` `/quit` `/home` `/delete` `/rename` `/model` `/effort` `/always-approve` `/auto` `/multiline` `/history` `/compact-mode` `/vim-mode` `/minimal` `/fullscreen` `/plan` `/view-plan` `/memory` `/flush` `/dream` `/remember` `/hooks` `/plugins` `/marketplace` `/skills` `/imagine` `/imagine-video` `/loop` `/goal` `/deep-research` `/workflow` `/workflows` `/theme` `/feedback` `/btw` `/mcps` `/doctor` `/release-notes` `/docs` `/tutorial` `/import-claude`
 
 ## 测试、发行与证据
 
-- [x] done Blood core 单元测试（29 个当前通过）
+- [x] done Blood core 单元测试（30 个当前通过）
 - [x] done Linux CLI 编译与 smoke test（version/doctor/configure/models/sessions）
 - [ ] partial 真实模型 API 端到端测试（三种协议本地集成与桌面端到端已通过；真实商业 API key 尚未配置/验证）
 - [ ] todo TUI/Desktop headless + GUI 测试

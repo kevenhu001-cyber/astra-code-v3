@@ -27,6 +27,21 @@ pub struct ModelConfig {
     pub enabled: bool = true,
 }
 
+
+/// Streamable-HTTP MCP server configuration. `command`/`args` reserve the
+/// stdio shape for compatibility, but the Blood rewrite currently implements
+/// only real HTTP MCP transport and reports stdio servers as unsupported.
+@derive(std.Json)
+pub struct McpServerConfig {
+    pub id: str,
+    pub kind: str = "http",
+    pub url: str = "",
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub token_env: str = "",
+    pub enabled: bool = true,
+}
+
 @derive(std.Json)
 pub struct AstraConfig {
     pub providers: Vec<ProviderConfig> = [],
@@ -34,6 +49,7 @@ pub struct AstraConfig {
     pub default_model: str = "",
     pub theme: str = "auto",
     pub permission_mode: str = "default",
+    pub mcp_servers: Vec<McpServerConfig> = [],
 }
 
 @derive(std.Json)
