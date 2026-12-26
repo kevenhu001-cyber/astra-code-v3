@@ -167,3 +167,5 @@
 - 回归：core 32/32，CLI/Desktop/TUI check 通过。
 
 - Web 能力第一阶段：新增权限/审计边界内的 `web_fetch` 工具，支持 http/https、响应大小与字符截断、status/content-type 元数据。真实 localhost HTTP 集成返回 `hello web fetch integration`，证据 `evidence/web-fetch/`。通用 web_search 仍未实现。
+
+- Linux 发行包第一阶段：新增 `packaging/linux/build-deb.sh`，真实生成 `astracode_0.1.0_amd64.deb`，内含 CLI/TUI/desktop、`wgpu_native`、桌面入口和 launcher。已用 `dpkg-deb -x` 解包验证 `astracode version` 与 desktop 对 bundled wgpu 的动态链接；证据和 SHA256 在 `evidence/packaging/`。AppImage、MSI/EXE、DMG 未完成。
