@@ -8,9 +8,9 @@
 - [x] done 事件驱动 Agent 循环（多轮、工具调用、权限决策、错误消息、用量累计）
 - [x] done 流式文本事件通道（核心）
 - [ ] partial 推理摘要事件（已定义并由 OpenAI-compatible delta 解析，尚未全协议验证）
-- [ ] partial 任务取消（类型已定义，运行时控制未完成）
+- [ ] partial 任务取消（turn/tool 安全点协作取消与 Desktop/TUI 取消 UI 已实测；无法中断单个阻塞 HTTP/工具调用）
 - [ ] todo 追加指令 / steer
-- [ ] todo 自动重试与错误恢复策略
+- [ ] partial 自动重试与错误恢复策略（retryable provider error 自动重试已测试；更完整分类/退避待实现）
 - [ ] todo 并行工具调用
 - [ ] todo 子 Agent 编排
 - [ ] todo 长时间后台任务
@@ -65,7 +65,7 @@
 - [x] done CLI 实时流式事件渲染（本地协议集成通过）
 - [ ] todo 原版完整 CLI 参数兼容层
 - [ ] partial TUI 全屏交互界面（多行输入、异步流式、工具时间线、权限审批、多轮会话已实测；命令/会话/主题/终端面板待实现）
-- [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换、异步流式、权限审批卡；仍需多轮视觉/交互打磨）
+- [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换、异步流式、权限审批卡、运行活动胶囊、取消按钮、动画 diff/permission/settings 面板；仍需多轮视觉/交互打磨）
 - [ ] partial 深色/浅色主题、动画、设置页、Diff 面板、终端面板（主题切换与 Diff 面板已有；动画/完整设置/终端待实现）
 
 ## 原版命令迁移（首批清单）

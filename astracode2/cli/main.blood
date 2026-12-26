@@ -197,14 +197,6 @@ fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: 
         return 2u8
     }
     let .Ok((provider0, model0)) = selected else { return 2u8 }
-    let provider = core.ProviderConfig {
-        id: provider0.id.clone(),
-        kind: provider0.kind.clone(),
-        base_url: core.provider_base_url(provider0),
-        api_key_env: provider0.api_key_env.clone(),
-        api_key: provider0.api_key.clone(),
-        enabled: provider0.enabled,
-    }
     let model_id = if model_override.is_empty() { model0.model.clone() } else { model_override.clone() }
     let input_cost = model0.input_cost_per_million
     let output_cost = model0.output_cost_per_million
@@ -216,35 +208,20 @@ fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: 
             }
         }
     }
-    if provider.kind != "openai" && provider.kind != "openai-compatible" && provider.kind != "anthropic" && provider.kind != "gemini" {
-        std.sys.Stdio.eprintln("astracode: provider kind ${provider.kind} is recognized but its adapter is not available yet")
+    let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider0)?) } catch { err => .Err(err) }
+    if key_result is .Err(err) {
+        std.sys.Stdio.eprintln("astracode: ${err.message}")
         return 2u8
     }
-    let api_key = core.resolve_api_key(provider) catch {
-        err => {
-            std.sys.Stdio.eprintln("astracode: ${err.message}")
-            return 2u8
-        },
-    }
-    if api_key.is_empty() {
-        std.sys.Stdio.eprintln("astracode: provider has no API key; configure a key or environment variable")
-        return 2u8
-    }
+    let .Ok(api_key) = key_result else { return 2u8 }
     let mode = if readonly { "readonly" } else if always_approve { "always-approve" } else { "default" }
     let policy = core.PermissionPolicy { mode }
-    let outcome: std.Result<core.AgentRunResult, core.AgentError> = if provider.kind == "anthropic" {
-        provide { core.HostTools, InteractivePermissions(policy), core.AnthropicProvider(provider, api_key) } {
+    let routed_config = core.ensure_model_route(move config, provider0, model0.clone(), move api_key)
+    let resolved_config = core.resolve_config_api_keys(move routed_config)
+    let outcome: std.Result<core.AgentRunResult, core.AgentError> =
+        provide { core.HostTools, InteractivePermissions(policy), core.RouterProvider(resolved_config) } {
             invoke_agent(prompt, model_id, workspace, input_cost, output_cost)
         }
-    } else if provider.kind == "gemini" {
-        provide { core.HostTools, InteractivePermissions(policy), core.GeminiProvider(provider, api_key) } {
-            invoke_agent(prompt, model_id, workspace, input_cost, output_cost)
-        }
-    } else {
-        provide { core.HostTools, InteractivePermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
-            invoke_agent(prompt, model_id, workspace, input_cost, output_cost)
-        }
-    }
     match outcome {
         .Ok(result) => {
             let now = std.sys.Clock.now()

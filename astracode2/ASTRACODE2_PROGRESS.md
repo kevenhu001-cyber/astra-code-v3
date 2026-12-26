@@ -101,3 +101,13 @@
 - Agent loop 新增 retryable provider error 自动重试（默认最多 2 次重试），并发出 `Retrying` 事件；CLI 会实时显示 retry 行。`FlakyTestProvider` 测试证明 500/retryable 首次失败后第二次恢复成功。
 - `AgentRunOptions` 增加 input/output cost per million；CLI/Desktop/TUI 从启用的 model 配置传递费率，token 汇总在非零费率下包含 `cost_usd`。核心测试覆盖费用估算。
 - 验证：`blood test core` 17/17、`blood test tuiapp` 1/1、`blood check cli/desktop` 通过。
+
+
+### 动态 BYOK Provider Router、协作取消与 UI Motion（2026-12-27）
+
+- 新增 `RouterProvider`：每次 completion 按 model registry 动态选择 OpenAI / Anthropic / Gemini / OpenAI-compatible provider，不再受启动时 provider 绑定；`ensure_model_route` 支持环境变量 fallback provider 的内存注册，`resolve_config_api_keys` 在 UI/进程主线程预解析 env key，避免 worker 持有非 shareable `std.sys.Env`。
+- CLI/Desktop/TUI 均已切换到共享 RouterProvider。`astracode --model anthropic-test` 与 `--model gemini-test` 在本地协议 mock 上真实完成跨 provider 路由、工具调用和文件写入；OpenAI-compatible 回归也通过。证据在 `evidence/router-openai/`、`evidence/router-anthropic/`、`evidence/router-gemini/`。
+- 核心新增协作式取消：`run_agent_with_cancel` 在 turn/tool 安全点消费取消 key；取消发生在权限等待中时，Desktop/TUI 会自动拒绝挂起权限以解除 worker 阻塞。这是真实协作取消，但尚不能中断已经处于内核/网络读写中的单个 HTTP 或工具调用。
+- Desktop 增加运行活动胶囊（Braille spinner + accent pulse）、Cancel 按钮、动画 diff 面板高度、动画 permission 面板高度、动画 Settings 侧边面板；Settings 面板现在展示 model、permission mode、session/workspace 的真实状态。视觉证据：`evidence/desktop-settings-panel.png`、`evidence/desktop-running-cancel-ui.png`、`evidence/desktop-cancelled-run.png`。
+- 实测 Desktop：输入 slow prompt → activity/cancel UI 出现 → Cancel → 挂起权限被自动拒绝 → agent 以 cancelled 结束，未写入文件。
+- 验证：`blood test core` 19/19、`blood test tuiapp` 1/1、`blood check cli/tuiapp/desktop` 通过。

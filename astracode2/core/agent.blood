@@ -38,19 +38,40 @@ fn complete_with_retry(
     }
 }
 
+fn cancellation_requested(cancel_ch: std.sync.Channel<u64>, cancel_key: u64) -> bool {
+    let requested = false
+    loop {
+        let next = cancel_ch.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(key) = next else { break }
+        if key == cancel_key { requested = true }
+    }
+    requested
+}
+
+fn fail_if_cancelled(cancel_ch: std.sync.Channel<u64>, cancel_key: u64, sink: std.sync.Sink<AgentEvent>) fails { AgentError } {
+    if cancellation_requested(cancel_ch, cancel_key) {
+        emit_agent_event(sink, AgentEvent.Error { message: "cancelled by user".clone() })
+        fail AgentError.Cancelled
+    }
+}
+
 /// Runs the shared autonomous agent loop. The concrete model, host tools and
 /// permission UX are supplied as effects by desktop, CLI, TUI or tests.
-pub fn run_agent(
+pub fn run_agent_with_cancel(
     workspace: str,
     model: str,
     move messages: Vec<ChatMessage>,
     options: AgentRunOptions,
+    cancel_ch: std.sync.Channel<u64>,
+    cancel_key: u64,
     sink: std.sync.Sink<AgentEvent>,
 ) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
     let total_usage = Usage {}
     let final_finish = ""
     let turn: u64 = 0u64
     loop {
+        fail_if_cancelled(cancel_ch, cancel_key, sink)?
         if turn >= options.max_turns.to_u64() {
             emit_agent_event(sink, AgentEvent.Error { message: "maximum agent turns reached".clone() })
             fail AgentError.Invalid { message: "maximum agent turns reached".clone() }
@@ -89,6 +110,7 @@ pub fn run_agent(
         }
 
         for call in assistant.tool_calls {
+            fail_if_cancelled(cancel_ch, cancel_key, sink)?
             emit_agent_event(sink, AgentEvent.ToolCallStarted { call: call.clone() })
             emit_agent_event(sink, AgentEvent.PermissionRequested { call: call.clone() })
             let decision = PermissionBroker.authorize(call.clone(), workspace)
@@ -120,6 +142,18 @@ pub fn run_agent(
             messages.push(ChatMessage.tool(call.id, call.name, output))
         }
     }
+}
+
+pub fn run_agent(
+    workspace: str,
+    model: str,
+    move messages: Vec<ChatMessage>,
+    options: AgentRunOptions,
+    sink: std.sync.Sink<AgentEvent>,
+) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
+    let cancel_ch = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move cancel_ch)
+    run_agent_with_cancel(workspace, model, move messages, options, cancel_ch, 0u64, sink)?
 }
 
 /// Test provider that asks for one tool on the first turn and finishes after
@@ -257,5 +291,33 @@ test "agent retries retryable provider failures and estimates cost" {
         } else {
             assert false
         }
+    }
+}
+
+test "agent cooperative cancellation stops before provider execution" {
+    provide { ScriptedTestProvider, EchoTestTools, AllowTestPermissions } {
+        let events = std.sync.Channel.new<AgentEvent>(8u64)
+        let event_sink = events.sink()
+        let cancel_ch = std.sync.Channel.unbounded<u64>()
+        let cancel_sink = cancel_ch.sink()
+        let _ = cancel_sink.send(1u64)
+        std.sync.Sink.release(move cancel_sink)
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent_with_cancel(
+                "/repo",
+                "test-model",
+                [ChatMessage.user("go")],
+                AgentRunOptions {},
+                cancel_ch,
+                1u64,
+                event_sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move event_sink)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move cancel_ch)
+        assert outcome is .Err(AgentError.Cancelled)
     }
 }

@@ -1,0 +1,3 @@
+
+[tool] write_file
+hello done

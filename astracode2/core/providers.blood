@@ -426,3 +426,127 @@ pub layer UnavailableProvider(message: str): ModelProvider {
         fail ProviderError { message: message.clone(), status: 0, retryable: false }
     }
 }
+
+/// Resolves environment-backed API keys once on the UI/process thread so the
+/// router itself remains shareable inside agent worker threads. Missing keys
+/// are left empty; local/OpenAI-compatible providers may legitimately use no key.
+pub fn resolve_config_api_keys(move config: AstraConfig) -> AstraConfig needs { std.sys.Env } {
+    let provider_count = config.providers.len()
+    for i in 0..provider_count {
+        if config.providers[i].api_key.is_empty() && !config.providers[i].api_key_env.is_empty() {
+            let key: std.Result<str, ProviderError> = try {
+                .Ok(resolve_api_key(config.providers[i])?)
+            } catch {
+                err => .Err(err),
+            }
+            if key is .Ok(value) {
+                config.providers[i].api_key = value
+            }
+        }
+    }
+    config
+}
+
+
+/// Ensures a selected provider/model pair exists in the mutable model registry
+/// used by RouterProvider. Environment fallback providers are inserted in memory
+/// only; user configuration files are not rewritten.
+pub fn ensure_model_route(move config: AstraConfig, provider: ProviderConfig, model: ModelConfig, move api_key: str) -> AstraConfig {
+    let have_provider = false
+    for p in config.providers {
+        if p.id == provider.id { have_provider = true }
+    }
+    if !have_provider {
+        config.providers.push(ProviderConfig {
+            id: provider.id.clone(), kind: provider.kind.clone(), base_url: provider_base_url(provider),
+            api_key_env: provider.api_key_env.clone(), api_key, enabled: provider.enabled,
+        })
+    }
+    let have_model = false
+    for m in config.models {
+        if m.id == model.id { have_model = true }
+    }
+    if !have_model {
+        config.models.push(model.clone())
+    }
+    config
+}
+
+fn routed_provider_parts(config: AstraConfig, model: str) -> Option<(ProviderConfig, str)> {
+    for m in config.models {
+        if m.enabled && (m.id == model || m.model == model) {
+            for p in config.providers {
+                if p.enabled && p.id == m.provider_id {
+                    let provider = ProviderConfig {
+                        id: p.id.clone(),
+                        kind: p.kind.clone(),
+                        base_url: provider_base_url(p),
+                        api_key_env: p.api_key_env.clone(),
+                        api_key: p.api_key.clone(),
+                        enabled: p.enabled,
+                    }
+                    return .Some((provider, m.model.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Dynamic BYOK provider router. Unlike a launch-time concrete provider, this
+/// layer chooses the configured provider for every completion request, so a
+/// desktop/TUI session can switch across OpenAI, Anthropic, Gemini, and
+/// OpenAI-compatible endpoints without restarting the client.
+pub layer RouterProvider(config: AstraConfig): ModelProvider needs { http.Client } {
+    fn complete(request: CompletionRequest, sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let selected = routed_provider_parts(config, request.model)
+        if selected is .None {
+            fail provider_error("no enabled configured model matches ${request.model}")
+        }
+        let .Some((provider, backend_model)) = selected else {
+            fail provider_error("no enabled configured model matches ${request.model}")
+        }
+        let routed = CompletionRequest { model: backend_model.clone(), ..request.clone() }
+        if provider.kind == "anthropic" {
+            provide { AnthropicProvider(provider, provider.api_key.clone()) } {
+                return ModelProvider.complete(routed, sink)?
+            }
+        }
+        if provider.kind == "gemini" {
+            provide { GeminiProvider(provider, provider.api_key.clone()) } {
+                return ModelProvider.complete(routed, sink)?
+            }
+        }
+        if provider.kind == "openai" || provider.kind == "openai-compatible" {
+            provide { OpenAiCompatibleProvider(provider, provider.api_key.clone()) } {
+                return ModelProvider.complete(routed, sink)?
+            }
+        }
+        fail provider_error("provider kind ${provider.kind} is recognized but its adapter is not available yet")
+    }
+}
+
+test "provider router maps model ids to their configured provider" {
+    let config = AstraConfig {
+        providers: [
+            ProviderConfig { id: "openai-main", kind: "openai", base_url: "", api_key: "a" },
+            ProviderConfig { id: "claude-main", kind: "anthropic", base_url: "", api_key: "b" },
+        ],
+        models: [
+            ModelConfig { id: "gpt", provider_id: "openai-main", model: "gpt-4o-mini" },
+            ModelConfig { id: "claude", provider_id: "claude-main", model: "claude-sonnet" },
+        ],
+    }
+    let first = routed_provider_parts(config, "gpt")
+    assert first is .Some(_)
+    let second = routed_provider_parts(config, "claude-sonnet")
+    assert second is .Some(_)
+    if second is .Some((provider, model)) {
+        assert provider.kind == "anthropic"
+        assert provider.base_url == "https://api.anthropic.com"
+        assert model == "claude-sonnet"
+    } else {
+        assert false
+    }
+    assert routed_provider_parts(config, "missing") is .None
+}

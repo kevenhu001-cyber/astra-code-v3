@@ -27,11 +27,14 @@ struct DesktopState {
     latest_diff: str = ""
     input_cost_per_million: f64 = 0.0
     output_cost_per_million: f64 = 0.0
+    next_run_id: u64 = 1
+    current_run_id: u64 = 0
 }
 
 enum Msg {
     Composer { change: ui.FieldChange }
     Send
+    CancelRun
     ToggleModelMenu
     PickModel { index: u64 }
     OpenSession { index: u64 }
@@ -59,6 +62,7 @@ struct AgentRequest {
     messages: Vec<core.ChatMessage> = []
     input_cost_per_million: f64 = 0.0
     output_cost_per_million: f64 = 0.0
+    run_id: u64 = 0
 }
 
 linear struct PermissionUi {
@@ -180,6 +184,16 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                 ui.kit.select(mut v, "model", "Select model", model_names, .Some(s.selected_model), s.model_open, s.theme, .ToggleModelMenu, pick_model)
                 ui.kit.button(mut v, "theme", match s.theme { .Dark => "Light", .Light => "Dark" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 9.0 }, s.theme, .ToggleTheme)
             }
+            if s.running {
+                let pulse = 0.68 + 0.22 * std.f32.sin((s.tick % 40u64).to_f32() * 0.35)
+                let activity_bg = v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.10 + pulse * 0.08)), radius: 999.0, border_w: 1.0, border: .Some(t.accent.with_alpha(0.22 + pulse * 0.18)), pad: ui.Insets.xy(10.0, 6.0) })
+                v.row("activity", ui.Box { style: activity_bg, align: .Center, gap: 8.0 }) { mut v =>
+                    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                    let frame = frames[(s.tick / 2u64) % frames.len()]
+                    v.text("activity-spin", frame, v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.text("activity-label", "Agent is working — streaming, tools, and approvals update live", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, 0u8) }))
+                }
+            }
             v.col("conversation-shell", ui.Box { w: .Fill, h: .Fill, style: panel_bg, pad: ui.Insets.all(14.0) }) { mut v =>
                 v.scroll("conversation", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
                     if s.messages.len() == 0u64 {
@@ -195,8 +209,9 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            if !s.latest_diff.is_empty() {
-                v.col("diff-panel", ui.Box { w: .Fill, h: .Fixed(150.0), style: panel_bg, pad: ui.Insets.all(10.0), gap: 6.0 }) { mut v =>
+            let diff_h = v.spring("diff-panel-height", if s.latest_diff.is_empty() { 0.0 } else { 150.0 }, ui.motion.SETTLE)
+            if diff_h > 1.0 {
+                v.col("diff-panel", ui.Box { w: .Fill, h: .Fixed(diff_h), style: panel_bg, pad: ui.Insets.all(10.0), gap: 6.0 }) { mut v =>
                     v.text("diff-title", "Diff review", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
                     v.scroll("diff-scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
                         let diff_lines = std.text.split(s.latest_diff, "\n")
@@ -219,12 +234,41 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            if s.pending_permissions.len() > 0u64 {
-                permission_card(mut v, s.pending_permissions[0u64], s.theme)
+            let perm_h = v.spring("permission-height", if s.pending_permissions.len() > 0u64 { 132.0 } else { 0.0 }, ui.motion.SETTLE)
+            if perm_h > 1.0 && s.pending_permissions.len() > 0u64 {
+                v.col("permission-shell", ui.Box { w: .Fill, h: .Fixed(perm_h) }) { mut v =>
+                    permission_card(mut v, s.pending_permissions[0u64], s.theme)
+                }
             }
             v.row("composer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 ui.kit.field(mut v, "prompt", "Ask Astracode", s.composer, s.theme, composer_changed)
                 solid_button(mut v, "send", if s.running { "Running" } else { "Send" }, 96.0, s.theme, .Send)
+                if s.running {
+                    ui.kit.button(mut v, "cancel-run", "Cancel", ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 9.0 }, s.theme, .CancelRun)
+                }
+            }
+        }
+        let settings_w = v.spring("settings-panel-width", if s.show_settings { 252.0 } else { 0.0 }, ui.motion.SETTLE)
+        if settings_w > 1.0 {
+            v.col("settings-panel", ui.Box { w: .Fixed(settings_w), h: .Fill, pad: ui.Insets.all(16.0), gap: 14.0, style: sidebar_bg }) { mut v =>
+                v.text("settings-title", "Settings", title_st)
+                v.text("settings-model-label", "MODEL", small_st)
+                v.col("settings-model-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                    v.text("settings-model", s.model_id, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.text("settings-model-note", "Provider routing is launch-bound in this build", muted_st)
+                }
+                v.text("settings-permission-label", "PERMISSIONS", small_st)
+                v.col("settings-permission-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                    v.text("settings-permission", s.permission_mode, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.text("settings-permission-note", "Interactive approvals are enforced by the shared core", muted_st)
+                }
+                v.text("settings-session-label", "SESSION", small_st)
+                v.col("settings-session-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                    v.text("settings-session", s.session_id, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+                    v.text("settings-workspace", s.workspace, muted_st)
+                }
+                v.spacer("settings-grow", .Fill, .Fill)
+                ui.kit.button(mut v, "close-settings", "Close settings", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 9.0 }, s.theme, .ToggleSettings)
             }
         }
     }
@@ -234,6 +278,7 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
 fn desktop_agent_worker(
     req_ch: std.sync.Channel<AgentRequest>,
     ui_sink: std.sync.Sink<Msg>,
+    cancel_ch: std.sync.Channel<u64>,
 ) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, std.tasks.Tasks, std.sys.Fs } {
     loop {
         let req = req_ch.recv() catch {
@@ -276,7 +321,7 @@ fn desktop_agent_worker(
                 std.sync.Sink.release(move forward_sink)
             }
             let result: std.Result<core.AgentRunResult, core.AgentError> = try {
-                .Ok(core.run_agent(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16, input_cost_per_million: req.input_cost_per_million, output_cost_per_million: req.output_cost_per_million }, event_sink)?)
+                .Ok(core.run_agent_with_cancel(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16, input_cost_per_million: req.input_cost_per_million, output_cost_per_million: req.output_cost_per_million }, cancel_ch, req.run_id, event_sink)?)
             } catch {
                 err => .Err(err),
             }
@@ -407,6 +452,7 @@ fn on(
     req_sink: std.sync.Sink<AgentRequest>,
     ui_ch: std.sync.Channel<Msg>,
     perm: PermissionUi,
+    cancel_sink: std.sync.Sink<u64>,
 ) -> ui.Cmds<Msg> {
     match msg {
         .Composer { change } => { let _ = s.composer.apply_change(change) }
@@ -416,9 +462,11 @@ fn on(
                 s.history.push(core.ChatMessage.user(text.clone()))
                 let req = AgentRequest {
                     prompt: text.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone(),
-                    session_id: s.session_id.clone(), config_root: s.config_root.clone(), messages: s.history.clone(), input_cost_per_million: s.input_cost_per_million, output_cost_per_million: s.output_cost_per_million,
+                    session_id: s.session_id.clone(), config_root: s.config_root.clone(), messages: s.history.clone(), input_cost_per_million: s.input_cost_per_million, output_cost_per_million: s.output_cost_per_million, run_id: s.next_run_id,
                 }
                 if req_sink.try_send(move req) is .Ok(_) {
+                    s.current_run_id = s.next_run_id
+                    s.next_run_id += 1u64
                     s.running = true
                     s.stream_open = false
                     s.messages.push("You: $text")
@@ -431,6 +479,7 @@ fn on(
             }
         }
         .Tick => {
+            s.tick += 1u64
             drain_agent_updates(mut s, ui_ch)
             drain_permission_requests(mut s, perm)
             if s.running { cmds.after(std.time.millis(80i64), .Tick) }
@@ -447,6 +496,15 @@ fn on(
         .PermissionReject => {
             answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "rejected by user".clone() })
             s.messages.push("Permission rejected.".clone())
+        }
+        .CancelRun => {
+            if s.running {
+                let _ = cancel_sink.try_send(s.current_run_id)
+                if s.pending_permissions.len() > 0u64 {
+                    answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "cancelled by user".clone() })
+                }
+                s.messages.push("Cancellation requested; the agent will stop at the next safe point.".clone())
+            }
         }
         .ToggleModelMenu => { s.model_open = !s.model_open }
         .PickModel { index } => {
@@ -483,6 +541,7 @@ fn on(
             s.session_id = "${s.session_id}-${s.session_seq}".clone()
         }
         .Quit => {
+            if s.running { let _ = cancel_sink.try_send(s.current_run_id) }
             if s.pending_permissions.len() > 0u64 {
                 answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "window closed".clone() })
             }
@@ -539,29 +598,34 @@ fn run_ui(move state: DesktopState, move perm: PermissionUi) -> u8
     let req_sink = req_ch.sink()
     let ui_ch = std.sync.Channel.new<Msg>(64u64)
     let ui_sink = ui_ch.sink()
+    let cancel_ch = std.sync.Channel.unbounded<u64>()
+    let cancel_sink = cancel_ch.sink()
     scope {
         let worker = fork {
-            desktop_agent_worker(req_ch, ui_sink)
+            desktop_agent_worker(req_ch, ui_sink, cancel_ch)
         }
         let rc = ui.run("Astracode", 980.0, 680.0, move state, draw, { mut s, move msg, move cmds =>
-            on(mut s, move msg, move cmds, req_sink, ui_ch, perm)
+            on(mut s, move msg, move cmds, req_sink, ui_ch, perm, cancel_sink)
         })
         std.sync.Sink.release(move req_sink)
         let _ = std.tasks.Task.join(move worker)
         std.sync.Sink.release(move ui_sink)
+        std.sync.Sink.release(move cancel_sink)
         let PermissionUi { requests: perm_requests, response_sink: perm_response_sink } = move perm
         std.sync.Channel.close(req_ch)
         std.sync.Channel.close(ui_ch)
+        std.sync.Channel.close(cancel_ch)
         std.sync.Sink.release(move perm_response_sink)
         std.sync.Channel.close(perm_requests)
         let _ = std.sync.Channel.into_vec(move req_ch)
         let _ = std.sync.Channel.into_vec(move ui_ch)
+        let _ = std.sync.Channel.into_vec(move cancel_ch)
         let _ = std.sync.Channel.into_vec(move perm_requests)
         rc
     }
 }
 
-fn launch_with_model(move state: DesktopState, provider: core.ProviderConfig, api_key: str) -> u8
+fn launch_with_router(move state: DesktopState, move config: core.AstraConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, ui.WindowHost }
 {
     let policy = core.PermissionPolicy { mode: state.permission_mode.clone() }
@@ -571,18 +635,8 @@ fn launch_with_model(move state: DesktopState, provider: core.ProviderConfig, ap
     let permission_response_sink = permission_responses.sink()
     let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
     let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
-    if provider.kind == "anthropic" {
-        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.AnthropicProvider(provider, api_key) } {
-            run_ui(move state, move perm)
-        }
-    } else if provider.kind == "gemini" {
-        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.GeminiProvider(provider, api_key) } {
-            run_ui(move state, move perm)
-        }
-    } else {
-        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.OpenAiCompatibleProvider(provider, api_key) } {
-            run_ui(move state, move perm)
-        }
+    provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
+        run_ui(move state, move perm)
     }
 }
 
@@ -637,6 +691,8 @@ pub fn main() -> u8 {
         if state.model_backend_ids.len() == 1u64 && state.model_backend_ids[0].is_empty() {
             state.model_backend_ids[0] = model0.model.clone()
         }
-        launch_with_model(move state, provider, api_key)
+        let routed_config = core.ensure_model_route(move config, provider, model0.clone(), move api_key)
+        let resolved_config = core.resolve_config_api_keys(move routed_config)
+        launch_with_router(move state, move resolved_config)
     }
 }
