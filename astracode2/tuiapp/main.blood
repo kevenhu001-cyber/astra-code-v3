@@ -11,6 +11,11 @@ struct TuiState {
     scroll: u32 = 0
     session_id: str = ""
     history: Vec<core.ChatMessage> = []
+    permission_pending: bool = false
+    permission_tool: str = ""
+    permission_args: str = ""
+    permission_workspace: str = ""
+    permission_mode: str = "default"
 }
 
 struct AgentRequest {
@@ -22,11 +27,17 @@ struct AgentRequest {
     messages: Vec<core.ChatMessage> = []
 }
 
+linear struct PermissionUi {
+    requests: std.sync.Channel<core.PermissionRequest>,
+    response_sink: std.sync.Sink<core.PermissionDecision>,
+}
+
 enum Msg {
     Stream { text: str }
     Line { text: str }
     Done { text: str, input_tokens: u64, output_tokens: u64, messages: Vec<core.ChatMessage> }
     Failed { text: str }
+    Permission { tool: str, args: str, workspace: str }
     NewSession
     Quit
 }
@@ -122,11 +133,30 @@ priv fn agent_worker(
     }
 }
 
+priv fn permission_bridge(
+    requests: std.sync.Channel<core.PermissionRequest>,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    loop {
+        let req = requests.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let _ = ui_sink.send(Msg.Permission { tool: req.call.name.clone(), args: req.call.arguments_json.clone(), workspace: req.workspace.clone() })
+        let _ = waker.wake()
+    }
+}
+
+priv fn send_permission(response_sink: std.sync.Sink<core.PermissionDecision>, move decision: core.PermissionDecision) {
+    let _ = response_sink.try_send(move decision)
+}
+
 priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) needs { std.sys.Env } {
     let prompt = s.input.text().trim()
     if prompt.is_empty() || s.running { return }
     if prompt == "/new" {
         s.messages.clear()
+        s.history.clear()
         s.input.set_text("")
         return
     }
@@ -184,6 +214,14 @@ priv fn draw(mut s: TuiState, mut v: tui.View<Msg>) {
                         }
                     }
                 }
+                if s.permission_pending {
+                    v.col_keyed("permission", width: .Fill, height: .fixed(5), gap: 0, padding: .x(1), background: th.raised) { v =>
+                        v.text("PERMISSION REQUIRED", foreground: th.warn.foreground, bold: true)
+                        v.text("tool: ${s.permission_tool}", foreground: th.text.foreground, wrap: true)
+                        v.text(s.permission_args, foreground: th.quiet.foreground, wrap: true)
+                        v.text("[y] allow once   [a] always allow   [n] reject", foreground: th.text.foreground, bold: true)
+                    }
+                }
                 v.col_keyed("composer", width: .Fill, height: .fixed(5), padding: .x(1), background: th.raised) { v =>
                     tui.text_input_themed(mut v, "prompt", mut s.input, "Ask Astracode", border: .Rounded, height: .fixed(3))
                 }
@@ -226,14 +264,47 @@ priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
             .Redraw
         },
         .Failed { text } => { s.messages.push("error: $text"); s.running = false; s.stream_open = false; .Redraw },
+        .Permission { tool, args, workspace } => {
+            s.permission_pending = true
+            s.permission_tool = tool.clone()
+            s.permission_args = args.clone()
+            s.permission_workspace = workspace.clone()
+            .Redraw
+        },
         .NewSession => { s.messages.clear(); s.stream_open = false; .Redraw },
         .Quit => .Quit,
     }
 }
 
-priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>) -> tui.Action needs { std.sys.Env } {
+priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>, response_sink: std.sync.Sink<core.PermissionDecision>) -> tui.Action needs { std.sys.Env } {
     if ev is terminal.Event.Key { code, mods, kind } {
-        if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') { return .Quit }
+        if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') {
+            if s.permission_pending {
+                send_permission(response_sink, core.PermissionDecision.Deny { reason: "quit before approval".clone() })
+            }
+            return .Quit
+        }
+        if kind != terminal.KEY_RELEASE && s.permission_pending {
+            if code == 'y' || code == 'Y' {
+                send_permission(response_sink, core.PermissionDecision.Allow)
+                s.permission_pending = false
+                s.messages.push("permission allowed once".clone())
+                return .Redraw
+            }
+            if code == 'a' || code == 'A' {
+                send_permission(response_sink, core.PermissionDecision.AllowForSession)
+                s.permission_pending = false
+                s.messages.push("permission allowed for session".clone())
+                return .Redraw
+            }
+            if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+                send_permission(response_sink, core.PermissionDecision.Deny { reason: "rejected by user".clone() })
+                s.permission_pending = false
+                s.messages.push("permission rejected".clone())
+                return .Redraw
+            }
+            return .Redraw
+        }
         if kind != terminal.KEY_RELEASE {
             let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
             if action == tui.InputAction.Submit {
@@ -258,10 +329,10 @@ priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs, std.sys.Clo
         "no model configured".clone()
     }
     let now = std.sys.Clock.now()
-    TuiState { workspace, model_id: model, session_id: "s$now".clone() }
+    TuiState { workspace, model_id: model, session_id: "s$now".clone(), permission_mode: config.permission_mode.clone() }
 }
 
-priv fn run_tui(mut state: TuiState) -> u8
+priv fn run_tui(mut state: TuiState, move perm: PermissionUi) -> u8
     needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
 {
     let config = tui.RunConfig { title: "Astracode", tick_ms: 80u64 }
@@ -274,21 +345,29 @@ priv fn run_tui(mut state: TuiState) -> u8
     let req_ch = std.sync.Channel.new<AgentRequest>(8u64)
     let req_sink = req_ch.sink()
     let ui_sink = inbox.sink()
+    let PermissionUi { requests: perm_requests, response_sink: perm_response_sink } = move perm
     let status = scope {
         let worker = fork {
             agent_worker(req_ch, ui_sink, waker)
+        }
+        let permission_worker = fork {
+            permission_bridge(perm_requests, ui_sink, waker)
         }
         let rc = tui.run(
             mut rt, mut state, config, wake, inbox,
             draw,
             on,
-            { mut s, ev, rx => on_event(mut s, ev, rx, req_sink) },
+            { mut s, ev, rx => on_event(mut s, ev, rx, req_sink, perm_response_sink) },
         )
         std.sync.Sink.release(move req_sink)
+        std.sync.Channel.close(perm_requests)
+        let _ = std.tasks.Task.join(move permission_worker)
         let _ = std.tasks.Task.join(move worker)
         std.sync.Sink.release(move ui_sink)
+        std.sync.Sink.release(move perm_response_sink)
         std.sync.Channel.close(req_ch)
         let _ = std.sync.Channel.into_vec(move req_ch)
+        let _ = std.sync.Channel.into_vec(move perm_requests)
         rc
     }
     if status == 0i32 { 0u8 } else { 1u8 }
@@ -297,20 +376,36 @@ priv fn run_tui(mut state: TuiState) -> u8
 priv fn launch_with_model(mut state: TuiState, provider: core.ProviderConfig, api_key: str) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup }
 {
-    let policy = core.PermissionPolicy { mode: "auto" }
+    let policy = core.PermissionPolicy { mode: state.permission_mode.clone() }
+    let permission_requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let permission_responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let permission_request_sink = permission_requests.sink()
+    let permission_response_sink = permission_responses.sink()
+    let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
     if provider.kind == "anthropic" {
-        provide { core.HostTools, core.PolicyPermissions(policy), core.AnthropicProvider(provider, api_key) } {
-            run_tui(mut state)
+        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.AnthropicProvider(provider, api_key) } {
+            run_tui(mut state, move perm)
         }
     } else if provider.kind == "gemini" {
-        provide { core.HostTools, core.PolicyPermissions(policy), core.GeminiProvider(provider, api_key) } {
-            run_tui(mut state)
+        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.GeminiProvider(provider, api_key) } {
+            run_tui(mut state, move perm)
         }
     } else {
-        provide { core.HostTools, core.PolicyPermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
-            run_tui(mut state)
+        provide { core.HostTools, core.ChannelPermissions(policy, move ends), core.OpenAiCompatibleProvider(provider, api_key) } {
+            run_tui(mut state, move perm)
         }
     }
+}
+
+priv fn readonly_permission_ui() -> (PermissionUi, std.sync.Shared<std.sync.Mutex<core.PermissionChannelEnds>>) {
+    let requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let request_sink = requests.sink()
+    let response_sink = responses.sink()
+    let perm = PermissionUi { requests: move requests, response_sink: response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(request_sink, move responses))
+    (move perm, move ends)
 }
 
 pub fn main() -> u8 {
@@ -326,8 +421,9 @@ pub fn main() -> u8 {
         }
         if selected is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
-            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
-                return run_tui(mut state)
+            let parts = readonly_permission_ui()
+            provide { core.HostTools, core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_tui(mut state, move parts.0)
             }
         }
         let .Ok((provider0, model0)) = selected else { return 2u8 }
@@ -338,8 +434,9 @@ pub fn main() -> u8 {
         let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider)?) } catch { err => .Err(err) }
         if key_result is .Err(err) {
             let policy = core.PermissionPolicy { mode: "readonly" }
-            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
-                return run_tui(mut state)
+            let parts = readonly_permission_ui()
+            provide { core.HostTools, core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_tui(mut state, move parts.0)
             }
         }
         let .Ok(api_key) = key_result else { return 2u8 }

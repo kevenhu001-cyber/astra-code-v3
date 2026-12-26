@@ -68,3 +68,12 @@
 - 证据：`evidence/desktop-permission-prompt.png`、`evidence/desktop-permission-approved.png`。
 - 验证：`blood test core` 16/16、`blood test tuiapp` 1/1、`blood check desktop`、`blood check cli` 通过。
 - 当前限制：TUI 权限审批尚未接入 ChannelPermissions；桌面权限卡还不是完全 Codex/OpenCode 式 modal，reject 反馈理由输入、diff 审查和终端面板仍未实现。
+
+
+### TUI 权限审批与多轮会话验证（2026-12-27）
+
+- TUI 已接入与桌面端相同的 `ChannelPermissions`：权限请求桥接 worker 将请求转为 UI 消息并唤醒终端；底部出现 OpenCode 风格三段审批区 `[y] allow once / [a] always allow / [n] reject`。
+- Linux Konsole 实测：输入 `write hello` 后审批区真实出现，按 `y` 后 `write_file` 成功，界面继续流式显示最终答复和 token 统计。
+- 同一会话继续输入 `write again`：mock 协议服务器因收到首轮 tool 结果直接返回文本，证明多轮历史已随请求发送；保存的 session JSON 含 6 条消息和两个用户 prompt（`write hello`、`write again`）。
+- 证据：`evidence/tui-permission-prompt.png`、`evidence/tui-multiturn.png`。
+- 注意：TUI 审批区当前是键盘快捷键面板，尚缺 rejection feedback 输入框、细粒度规则展示和鼠标操作。

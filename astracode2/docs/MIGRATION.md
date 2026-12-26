@@ -51,7 +51,7 @@
 
 - [x] done 权限策略层：readonly/default/auto/always-approve、allow/deny 列表
 - [x] done 默认只读工具自动允许，写操作默认需要审批
-- [x] partial 交互式审批（CLI once/session/deny；Desktop Allow once/Always/Reject 已实测；TUI 待接入）
+- [x] partial 交互式审批（CLI once/session/deny；Desktop/TUI Allow once/Always/Reject 已实测；rejection feedback 与细粒度规则待实现）
 - [x] partial 审批会话记忆（Desktop/ChannelPermissions 按工具名记忆 Always；细粒度路径/命令规则待实现）
 - [ ] todo 沙箱隔离
 - [ ] todo 操作审计日志
@@ -64,7 +64,7 @@
 - [x] done CLI：positional/-p 自主编程入口
 - [x] done CLI 实时流式事件渲染（本地协议集成通过）
 - [ ] todo 原版完整 CLI 参数兼容层
-- [ ] todo TUI 全屏交互界面
+- [ ] partial TUI 全屏交互界面（多行输入、异步流式、工具时间线、权限审批、多轮会话已实测；命令/会话/主题/终端面板待实现）
 - [ ] partial Codex 风格 Blood 原生桌面 UI（原生窗口、侧边栏、会话区、输入框、模型选择、主题切换、异步流式、权限审批卡；仍需多轮视觉/交互打磨）
 - [ ] todo 深色/浅色主题、动画、设置页、Diff 面板、终端面板
 
