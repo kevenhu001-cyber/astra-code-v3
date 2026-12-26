@@ -54,6 +54,12 @@ jobs:
           eval "exec clang -DUI_LINUX_HAS_WGPU=1 -I$HOME/.local/wgpu-native/include -L$HOME/.local/wgpu-native/lib -Wl,-rpath,$HOME/.local/wgpu-native/lib $args"
           SH
           chmod +x "$HOME/wgpu-cc"
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        run: blood pkg fetch
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        run: blood pkg fetch
       - name: Test core
         working-directory: astracode2
         run: blood test core
@@ -128,6 +134,10 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"
           Expand-Archive "$env:RUNNER_TEMP\blood.zip" "$env:RUNNER_TEMP\blood"
           Add-Content "$env:GITHUB_PATH" "$env:RUNNER_TEMP\blood\bin"
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        shell: pwsh
+        run: blood pkg fetch
       - name: Test core
         working-directory: astracode2
         shell: pwsh
