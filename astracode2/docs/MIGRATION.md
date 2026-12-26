@@ -15,7 +15,7 @@
 - [ ] todo 子 Agent 编排
 - [ ] todo 长时间后台任务
 - [ ] todo 计划模式
-- [ ] todo 上下文压缩、Token 精确统计、费用估算
+- [ ] partial 上下文压缩、Token 精确统计、费用估算（费用估算已接入配置费率；压缩与更精确 tokenizer 待实现）
 - [x] done 会话 JSON 持久化保存/读取/列表
 - [ ] partial 会话恢复（Desktop 可点击恢复持久化会话；fork、rewind、导出、分享待实现）
 
@@ -38,7 +38,7 @@
 - [x] done read_file / write_file / replace_in_file / list_dir / search_files
 - [x] done shell（超时、stdout、stderr、exit code）
 - [x] done git 参数执行
-- [ ] partial 通用 patch/diff（write/replace 已生成真实 unified diff，Desktop/TUI 有彩色审查面板；独立 patch 工具和逐 hunk 审批待实现）
+- [x] partial 通用 patch/diff（write/replace/apply_patch 真实实现并有 unified diff；Desktop/TUI 彩色审查面板；逐 hunk 审批待实现）
 - [ ] todo LSP 集成
 - [ ] todo 集成终端/PTY
 - [ ] todo 文件监听

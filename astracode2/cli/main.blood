@@ -106,6 +106,7 @@ fn render_event(event: core.AgentEvent) -> str {
         core.AgentEvent.UsageUpdated { .. } => "",
         core.AgentEvent.TurnStarted { .. } => "",
         core.AgentEvent.TurnFinished { .. } => "",
+        core.AgentEvent.Retrying { attempt, .. } => "\n[retrying provider attempt $attempt]\n",
         core.AgentEvent.Done => "\n",
         core.AgentEvent.Error { message } => "\n[error] $message\n",
     }
@@ -153,7 +154,7 @@ pub layer InteractivePermissions(policy: core.PermissionPolicy): core.Permission
     }
 }
 
-fn invoke_agent(prompt: str, model_id: str, workspace: str) -> std.Result<core.AgentRunResult, core.AgentError>
+fn invoke_agent(prompt: str, model_id: str, workspace: str, input_cost: f64, output_cost: f64) -> std.Result<core.AgentRunResult, core.AgentError>
     needs { std.sys.Stdio, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
 {
     let ch = std.sync.Channel.unbounded<core.AgentEvent>()
@@ -168,7 +169,7 @@ fn invoke_agent(prompt: str, model_id: str, workspace: str) -> std.Result<core.A
             }
         }
         let result: std.Result<core.AgentRunResult, core.AgentError> = try {
-            .Ok(core.run_agent(workspace, model_id, [core.ChatMessage.user(prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 24 }, sink)?)
+            .Ok(core.run_agent(workspace, model_id, [core.ChatMessage.user(prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 24, input_cost_per_million: input_cost, output_cost_per_million: output_cost }, sink)?)
         } catch {
             err => .Err(err),
         }
@@ -205,6 +206,16 @@ fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: 
         enabled: provider0.enabled,
     }
     let model_id = if model_override.is_empty() { model0.model.clone() } else { model_override.clone() }
+    let input_cost = model0.input_cost_per_million
+    let output_cost = model0.output_cost_per_million
+    if !model_override.is_empty() {
+        for m in config.models {
+            if m.id == model_override || m.model == model_override {
+                input_cost = m.input_cost_per_million
+                output_cost = m.output_cost_per_million
+            }
+        }
+    }
     if provider.kind != "openai" && provider.kind != "openai-compatible" && provider.kind != "anthropic" && provider.kind != "gemini" {
         std.sys.Stdio.eprintln("astracode: provider kind ${provider.kind} is recognized but its adapter is not available yet")
         return 2u8
@@ -223,15 +234,15 @@ fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: 
     let policy = core.PermissionPolicy { mode }
     let outcome: std.Result<core.AgentRunResult, core.AgentError> = if provider.kind == "anthropic" {
         provide { core.HostTools, InteractivePermissions(policy), core.AnthropicProvider(provider, api_key) } {
-            invoke_agent(prompt, model_id, workspace)
+            invoke_agent(prompt, model_id, workspace, input_cost, output_cost)
         }
     } else if provider.kind == "gemini" {
         provide { core.HostTools, InteractivePermissions(policy), core.GeminiProvider(provider, api_key) } {
-            invoke_agent(prompt, model_id, workspace)
+            invoke_agent(prompt, model_id, workspace, input_cost, output_cost)
         }
     } else {
         provide { core.HostTools, InteractivePermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
-            invoke_agent(prompt, model_id, workspace)
+            invoke_agent(prompt, model_id, workspace, input_cost, output_cost)
         }
     }
     match outcome {
@@ -249,7 +260,11 @@ fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: 
             }
             core.save_session_at(root, session) catch { _ => () }
             if result.usage.input_tokens + result.usage.output_tokens > 0u64 {
-                std.sys.Stdio.eprintln("tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens}")
+                if result.usage.cost_usd > 0.0 {
+                    std.sys.Stdio.eprintln("tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens} cost_usd=${result.usage.cost_usd}")
+                } else {
+                    std.sys.Stdio.eprintln("tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens}")
+                }
             }
             0u8
         },

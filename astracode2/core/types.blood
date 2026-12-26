@@ -135,6 +135,7 @@ pub enum AgentEvent {
     UsageUpdated { usage: Usage },
     TurnStarted { turn: u64 },
     TurnFinished { turn: u64 },
+    Retrying { attempt: u64, message: str },
     Done,
     Error { message: str },
 }
@@ -164,6 +165,9 @@ pub struct AgentRunOptions {
     pub max_output_tokens: u64 = 8192,
     pub temperature: Option<f64> = Option.None,
     pub reasoning_effort: str = "",
+    pub provider_retries: u64 = 2,
+    pub input_cost_per_million: f64 = 0.0,
+    pub output_cost_per_million: f64 = 0.0,
 }
 
 pub fn ChatMessage.user(content: str) -> ChatMessage {

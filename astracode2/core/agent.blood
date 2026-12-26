@@ -15,6 +15,29 @@ fn tool_denied_message(reason: str) -> str {
     }
 }
 
+fn complete_with_retry(
+    request: CompletionRequest,
+    sink: std.sync.Sink<AgentEvent>,
+    attempt: u64,
+    max_attempts: u64,
+) -> CompletionResult needs { ModelProvider } fails { ProviderError } {
+    let outcome: std.Result<CompletionResult, ProviderError> = try {
+        .Ok(ModelProvider.complete(request, sink)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(result) => result,
+        .Err(err) => {
+            if err.retryable && attempt < max_attempts {
+                emit_agent_event(sink, AgentEvent.Retrying { attempt: attempt + 1u64, message: err.message.clone() })
+                return complete_with_retry(request, sink, attempt + 1u64, max_attempts)?
+            }
+            fail err.clone()
+        },
+    }
+}
+
 /// Runs the shared autonomous agent loop. The concrete model, host tools and
 /// permission UX are supplied as effects by desktop, CLI, TUI or tests.
 pub fn run_agent(
@@ -44,13 +67,17 @@ pub fn run_agent(
             reasoning_effort: options.reasoning_effort.clone(),
             stream: true,
         }
-        let result = ModelProvider.complete(request, sink) catch {
+        let result = complete_with_retry(request, sink, 1u64, options.provider_retries + 1u64) catch {
             err => {
                 emit_agent_event(sink, AgentEvent.Error { message: err.message.clone() })
                 fail AgentError.Provider { error: err.clone() }
             },
         }
-        total_usage = Usage.add(total_usage, result.usage)
+        let turn_usage = result.usage
+        turn_usage.cost_usd =
+            (turn_usage.input_tokens.to_f64() * options.input_cost_per_million +
+             turn_usage.output_tokens.to_f64() * options.output_cost_per_million) / 1000000.0
+        total_usage = Usage.add(total_usage, turn_usage)
         emit_agent_event(sink, AgentEvent.UsageUpdated { usage: total_usage.clone() })
         final_finish = result.finish_reason.clone()
         let assistant = result.message.clone()
@@ -176,6 +203,57 @@ test "agent loop records permission denial as tool output" {
         if outcome is .Ok(result) {
             assert result.turns == 2u64
             assert result.messages[2].content.contains("permission denied")
+        } else {
+            assert false
+        }
+    }
+}
+
+fn drop_u64_mutex(move m: std.sync.Mutex<u64>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+pub layer FlakyTestProvider: ModelProvider {
+    let attempts: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer drop_u64_mutex(move attempts)
+
+    fn complete(_request: CompletionRequest, _sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let n = std.sync.Mutex.with<u64, u64>(attempts, |mut count: u64| -> u64 {
+            count += 1u64
+            count
+        })
+        if n == 1u64 {
+            fail ProviderError { message: "temporary provider failure".clone(), status: 500, retryable: true }
+        }
+        CompletionResult {
+            message: ChatMessage.assistant("recovered", []),
+            usage: Usage { input_tokens: 4, output_tokens: 2 },
+            finish_reason: "stop",
+        }
+    }
+}
+
+test "agent retries retryable provider failures and estimates cost" {
+    provide { FlakyTestProvider, EchoTestTools, AllowTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent(
+                "/repo",
+                "test-model",
+                [ChatMessage.user("go")],
+                AgentRunOptions { provider_retries: 2, input_cost_per_million: 10.0, output_cost_per_million: 30.0 },
+                sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        if outcome is .Ok(result) {
+            assert result.messages[1].content == "recovered"
+            assert result.usage.cost_usd > 0.00009
+            assert result.usage.cost_usd < 0.00011
         } else {
             assert false
         }

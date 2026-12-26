@@ -122,6 +122,26 @@ fn replace_in_file_tool(args: view std.json.Value, workspace: str) -> str needs 
     write_result_json(path, unified_diff_text(text, updated, rel_path))
 }
 
+fn apply_patch_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let rel_path = required_arg(args, "path", "apply_patch")?
+    let patch = required_arg(args, "patch", "apply_patch")?
+    let path = workspace_path(workspace, rel_path, "apply_patch")?
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail io_tool_error("apply_patch", path),
+        std.Malformed { .. } => fail tool_error("file is not valid UTF-8: $path", "apply_patch"),
+    }
+    let updated_bytes = diff.apply_unified(text, patch) catch {
+        _ => fail tool_error("patch does not apply cleanly to $rel_path", "apply_patch"),
+    }
+    let updated = updated_bytes.into_str() catch {
+        std.Malformed { .. } => fail tool_error("patched file is not valid UTF-8: $path", "apply_patch"),
+    }
+    std.sys.write_text(path, updated) catch {
+        std.sys.IoError { .. } => fail io_tool_error("apply_patch", path),
+    }
+    write_result_json(path, unified_diff_text(text, updated, rel_path))
+}
+
 fn list_dir_tool(args: view std.json.Value, workspace: str) -> str needs { std.sys.Fs } fails { ToolError } {
     let path_arg = optional_arg(args, "path")
     let path = workspace_path(workspace, if path_arg.is_empty() { "." } else { path_arg }, "list_dir")?
@@ -248,6 +268,8 @@ pub layer HostTools: ToolExecutor needs { std.sys.Fs, std.sys.Process } {
             write_file_tool(args, workspace)?
         } else if call.name == "replace_in_file" {
             replace_in_file_tool(args, workspace)?
+        } else if call.name == "apply_patch" {
+            apply_patch_tool(args, workspace)?
         } else if call.name == "list_dir" {
             list_dir_tool(args, workspace)?
         } else if call.name == "search_files" {
@@ -271,6 +293,7 @@ pub fn host_tool_specs() -> Vec<ToolSpec> {
         tool_spec("read_file", "Read a UTF-8 file inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"path\"]}"),
         tool_spec("write_file", "Write a UTF-8 file inside the workspace, replacing existing content.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"create_dirs\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}"),
         tool_spec("replace_in_file", "Replace exact text in a UTF-8 file inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"occurrences\":{\"type\":\"integer\"}},\"required\":[\"path\",\"old\",\"new\"]}"),
+        tool_spec("apply_patch", "Apply a unified diff patch to one UTF-8 file inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"patch\":{\"type\":\"string\"}},\"required\":[\"path\",\"patch\"]}"),
         tool_spec("list_dir", "List files and directories inside the workspace.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}"),
         tool_spec("search_files", "Recursively find workspace files containing exact text. Skips .git, target and node_modules.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"text\"]}"),
         tool_spec("shell", "Run a shell command in the workspace and capture stdout, stderr and exit status.", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}"),
@@ -299,7 +322,14 @@ test "host tools read write replace list and search" {
         let replace_args = std.json.Value.parse("{\"path\":\"a.txt\",\"old\":\"world\",\"new\":\"astra\"}")?
         assert replace_in_file_tool(replace_args, root)?.contains("\"ok\":true")
         assert read_file_tool(read_args, root)? == "hello astra"
+        let patch_text = diff.format_unified("hello astra", "hello patched", "a/a.txt", "b/a.txt", 3u64).into_str_lossy()
+        let patch_obj = jobject()
+        jput_str(mut patch_obj, "path", "a.txt")
+        jput_str(mut patch_obj, "patch", patch_text)
+        let patch_args = jdone(move patch_obj)
+        assert apply_patch_tool(patch_args, root)?.contains("\"diff\":")
+        assert read_file_tool(read_args, root)? == "hello patched"
         assert list_dir_tool(std.json.Value.parse("{}")?, root)?.contains("a.txt")
-        assert search_files_tool(std.json.Value.parse("{\"text\":\"astra\"}")?, root)?.contains("a.txt")
+        assert search_files_tool(std.json.Value.parse("{\"text\":\"patched\"}")?, root)?.contains("a.txt")
     }
 }

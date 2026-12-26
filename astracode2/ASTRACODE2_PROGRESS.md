@@ -93,3 +93,11 @@
 - 桌面端新增 Diff review 面板，工具完成后展示补丁；TUI 也展示 diff 区。两端已改为按行着色：新增绿色、删除红色、hunk range 蓝色、上下文弱化。
 - Linux GUI 实测证据：`evidence/desktop-diff-panel.png`。
 - 当前限制：diff 面板还不是并排/内联可折叠代码审查器，也没有逐 hunk approve/reject；工具结果中的 diff 是审查数据基础。
+
+
+### Patch 工具、供应商重试与费用估算（2026-12-27）
+
+- 新增 `apply_patch` 宿主工具：统一 diff patch 在 workspace 约束内应用到单个 UTF-8 文件；失败会返回“does not apply cleanly”，成功后仍输出真实 diff。核心测试用 `diff.format_unified` 生成补丁并完成往返验证。
+- Agent loop 新增 retryable provider error 自动重试（默认最多 2 次重试），并发出 `Retrying` 事件；CLI 会实时显示 retry 行。`FlakyTestProvider` 测试证明 500/retryable 首次失败后第二次恢复成功。
+- `AgentRunOptions` 增加 input/output cost per million；CLI/Desktop/TUI 从启用的 model 配置传递费率，token 汇总在非零费率下包含 `cost_usd`。核心测试覆盖费用估算。
+- 验证：`blood test core` 17/17、`blood test tuiapp` 1/1、`blood check cli/desktop` 通过。
