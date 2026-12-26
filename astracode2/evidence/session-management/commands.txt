@@ -1,0 +1,10 @@
+$ astracode sessions fork 00000dc40bb392bd forked-test --cwd /tmp/astra-mcp-test
+forked-test
+$ astracode sessions rewind forked-test 2 --cwd /tmp/astra-mcp-test
+rewound forked-test to 2 messages; backup: forked-test-backup-16736269712186
+$ astracode sessions --cwd /tmp/astra-mcp-test
+00000dc40bb392bd
+00000dcb139d818a
+00000dd06e43ccd1
+forked-test-backup-16736269712186
+forked-test

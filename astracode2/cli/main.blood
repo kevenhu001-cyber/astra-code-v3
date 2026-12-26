@@ -11,7 +11,7 @@ fn out_ignore(s: str) needs { std.sys.Stdio } {
 }
 
 fn help_text() -> str {
-    "Astracode 2.0 (Blood rewrite)\n\nUsage:\n  astracode [options] <prompt>\n  astracode -p <prompt> [--model ID] [--cwd DIR] [--always-approve]\n  astracode configure\n  astracode models\n  astracode sessions [--cwd DIR]\n  astracode doctor\n  astracode version [--json]\n\nCore options:\n  -p, --print <prompt>       Run one autonomous coding prompt\n  -m, --model <id>           Override configured default model\n      --cwd <dir>            Workspace directory\n      --always-approve       Approve host tools without prompting\n      --readonly             Deny write, shell and git tools\n  -h, --help                 Show help\n"
+    "Astracode 2.0 (Blood rewrite)\n\nUsage:\n  astracode [options] <prompt>\n  astracode -p <prompt> [--model ID] [--cwd DIR] [--always-approve]\n  astracode configure\n  astracode models\n  astracode sessions [--cwd DIR]\n  astracode sessions fork SESSION_ID [NEW_ID] [--cwd DIR]\n  astracode sessions rewind SESSION_ID KEEP_MESSAGES [--cwd DIR]\n  astracode doctor\n  astracode version [--json]\n\nCore options:\n  -p, --print <prompt>       Run one autonomous coding prompt\n  -m, --model <id>           Override configured default model\n      --cwd <dir>            Workspace directory\n      --always-approve       Approve host tools without prompting\n      --readonly             Deny write, shell and git tools\n  -h, --help                 Show help\n"
 }
 
 fn arg_value(args: Vec<str>, flag: str) -> str {
@@ -524,8 +524,76 @@ fn sync_models_command(provider: str) -> u8 needs { std.sys.Env, std.sys.Fs, std
     0u8
 }
 
-fn sessions_command(workspace: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn sessions_command(workspace: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let root = core.config_home()
+    if args.len() > 2u64 && args[1] == "fork" {
+        let source = core.load_session_at(root, workspace, args[2]) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not load session '${args[2]}': ${err.message}")
+                return 1u8
+            },
+        }
+        let now = std.sys.Clock.now()
+        let new_id = if args.len() > 3u64 && !args[3].starts_with("--") { args[3].clone() } else { core.hex64(now) }
+        let forked = core.Session {
+            id: new_id.clone(),
+            workspace: source.workspace.clone(),
+            title: "${source.title} (fork)",
+            model: source.model.clone(),
+            created_at: "$now",
+            updated_at: "$now",
+            messages: source.messages.clone(),
+            total_usage: source.total_usage.clone(),
+        }
+        core.save_session_at(root, forked) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not save fork: ${err.message}")
+                return 1u8
+            },
+        }
+        out_ignore("$new_id\n")
+        return 0u8
+    }
+    if args.len() > 3u64 && args[1] == "rewind" {
+        let keep = std.num.parse_u64(args[3]) catch {
+            _ => {
+                std.sys.Stdio.eprintln("astracode: rewind message count must be an integer")
+                return 2u8
+            },
+        }
+        let session = core.load_session_at(root, workspace, args[2]) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not load session '${args[2]}': ${err.message}")
+                return 1u8
+            },
+        }
+        if keep > session.messages.len() {
+            std.sys.Stdio.eprintln("astracode: rewind count exceeds session length")
+            return 2u8
+        }
+        let backup_id = "${args[2]}-backup-${std.sys.Clock.now()}"
+        let backup = core.Session {
+            id: backup_id.clone(),
+            workspace: session.workspace.clone(),
+            title: "${session.title} (backup before rewind)",
+            model: session.model.clone(),
+            created_at: session.created_at.clone(),
+            updated_at: session.updated_at.clone(),
+            messages: session.messages.clone(),
+            total_usage: session.total_usage.clone(),
+        }
+        core.save_session_at(root, backup) catch { _ => () }
+        session.messages.truncate(keep)
+        session.updated_at = "${std.sys.Clock.now()}"
+        core.save_session_at(root, session) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not save rewound session: ${err.message}")
+                return 1u8
+            },
+        }
+        out_ignore("rewound ${args[2]} to $keep messages; backup: $backup_id\n")
+        return 0u8
+    }
     let ids = core.list_session_ids_at(root, workspace) catch { _ => [] }
     if ids.len() == 0u64 {
         out_ignore("No sessions for this workspace.\n")
@@ -621,7 +689,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
     if command == "sessions" {
         let cwd = arg_value(args, "--cwd")
-        return sessions_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }))
+        return sessions_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }), args)
     }
     let prompt = if arg_value(args, "-p").is_empty() { arg_value(args, "--print") } else { arg_value(args, "-p") }
     let prompt = if prompt.is_empty() { positional_prompt(args) } else { prompt }

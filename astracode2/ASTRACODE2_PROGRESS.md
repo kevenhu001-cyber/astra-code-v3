@@ -153,3 +153,5 @@
 - 真实本地 MCP mock 集成验证：`tools/list` 返回 echo 工具 schema；`tools/call` 请求体包含 `name=echo` 与嵌套 arguments，响应为 `echo:hello mcp`。证据：`evidence/mcp-http/`。
 - 限制明确：stdio MCP 尚不支持；每次工具调用是短生命周期 HTTP MCP 交换而非持久连接；MCP 工具尚未自动展开为 `server__tool` 命名空间，也没有独立权限策略。
 - 回归：core 30/30，CLI/Desktop/TUI check 全部通过。
+
+- 会话管理补强：CLI `sessions fork SESSION [NEW_ID]` 真实复制完整消息与 usage；`sessions rewind SESSION KEEP` 截断消息前自动创建 `*-backup-*` 会话。已用 `/tmp/astra-mcp-test` 真实 session 验证，证据 `evidence/session-management/`。限制：rewind 后 total_usage 仍保留历史累计，尚不能按消息精确重算。
