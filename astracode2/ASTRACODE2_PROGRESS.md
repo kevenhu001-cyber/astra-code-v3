@@ -48,3 +48,12 @@
 - 使用 OpenAI-compatible 本地协议服务器，在 Linux GUI 中真实输入 `write hello` 并点击 Send；共享核心 Agent 执行 `write_file`，工作区文件内容为 `hello from integration`，UI 显示 `Astracode: hello done` 与 token 汇总。
 - 证据：`evidence/desktop-first-ui.png`、`evidence/desktop-composer.png`、`evidence/desktop-agent-run.png`。
 - 当前桌面限制：Agent 同步执行会阻塞 UI；没有实时增量渲染；权限策略是桌面 auto（允许写/git、shell 仍需审批但尚无 GUI 审批面板）；视觉仍需多轮打磨。
+
+
+### TUI 跨线程流式端到端验证（2026-12-27）
+
+- 新 `tuiapp` 使用 Blood `pkg/tui` 实现全屏终端 UI：状态栏、项目侧栏、会话区、底部多行 composer、key hints。
+- 采用请求 Channel + UI Channel + terminal wake 的 actor 架构；Agent 在后台任务运行，UI 不被阻塞，文本 delta、工具开始/结束、权限事件持续进入界面。
+- 在 Konsole 中真实输入 `write hello`，本地 OpenAI-compatible 协议服务器驱动共享核心；`write_file` 成功写入工作区，界面展示工具事件、最终回答和 token 统计。
+- 证据：`evidence/tui-initial.png`、`evidence/tui-agent-run.png`。
+- 已按 OpenCode 参考加入首轮体验增强方向：多行 composer、运行 spinner、工具时间线；后续继续实现三阶段权限审批、diff 视图、命令面板和更丰富的 motion/状态反馈。

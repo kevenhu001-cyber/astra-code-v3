@@ -34,7 +34,25 @@ fn pick_model(index: u64) -> Msg {
 }
 
 fn chrome_theme(theme: ui.tokens.Theme) -> ui.Theme {
-    match theme { .Dark => ui.Theme.dark(), .Light => ui.Theme.light() }
+    let t = match theme { .Dark => ui.Theme.dark(), .Light => ui.Theme.light() }
+    t.accent = ui.Color.from_rgb(0x2563ebu32, 1.0)
+    t
+}
+
+fn solid_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, theme: ui.tokens.Theme, move msg: Msg) {
+    let t = chrome_theme(theme)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 9.0
+        bg: .Some(t.accent)
+        hover_bg: .Some(t.accent.with_alpha(0.86))
+        pressed_bg: .Some(t.accent.with_alpha(0.72))
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        focus_for: id
+    })
+    v.button_box(key, label, .Fixed { pt: width }, .Fixed { pt: 34.0 }, st, move msg)
 }
 
 fn message_bubble(mut v: ui.View<Msg>, key: str, text: str, user: bool, theme: ui.tokens.Theme) {
@@ -49,7 +67,7 @@ fn message_bubble(mut v: ui.View<Msg>, key: str, text: str, user: bool, theme: u
         color: .Some(t.text)
     })
     v.col(key, ui.Box { style: st, w: .Fill }) { mut v =>
-        v.text("text", text, ui.StyleId.none())
+        v.text("text", text, v.style(ui.Style { color: .Some(t.text) }))
     }
 }
 
@@ -68,7 +86,7 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
                 v.text("mark", "A", logo_st)
                 v.text("name", "Astracode", title_st)
             }
-            ui.kit.button(mut v, "new", "New session", ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 9.0, fill: true }, s.theme, .NewSession)
+            solid_button(mut v, "new", "New session", 236.0, s.theme, .NewSession)
             v.text("projects-label", "PROJECT", small_st)
             v.col("project-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 3.0 }) { mut v =>
                 v.text("project-name", s.workspace, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
@@ -114,7 +132,7 @@ fn draw(s: DesktopState, mut v: ui.View<Msg>) {
             }
             v.row("composer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 ui.kit.field(mut v, "prompt", "Ask Astracode", s.composer, s.theme, composer_changed)
-                ui.kit.button(mut v, "send", if s.running { "Running" } else { "Send" }, ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true, disabled: s.running }, s.theme, .Send)
+                solid_button(mut v, "send", if s.running { "Running" } else { "Send" }, 96.0, s.theme, .Send)
             }
         }
     }
@@ -202,7 +220,7 @@ fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs } {
 }
 
 fn run_ui(move state: DesktopState) -> u8 needs { ui.WindowHost, core.ModelProvider, core.ToolExecutor, core.PermissionBroker } {
-    ui.run("Astracode", 1180.0, 760.0, move state, draw, on)
+    ui.run("Astracode", 980.0, 680.0, move state, draw, on)
 }
 
 fn launch_with_model(move state: DesktopState, provider: core.ProviderConfig, api_key: str) -> u8

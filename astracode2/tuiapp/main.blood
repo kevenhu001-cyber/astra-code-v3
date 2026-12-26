@@ -1,13 +1,340 @@
 namespace tuiapp
 
-pub fn greet() -> str {
-    "hello from tuiapp\n"
+struct TuiState {
+    input: tui.TextInputState = tui.TextInputState.multiline()
+    messages: Vec<str> = []
+    workspace: str = "."
+    model_id: str = ""
+    running: bool = false
+    stream_open: bool = false
+    tick: u64 = 0
+    scroll: u32 = 0
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+struct AgentRequest {
+    prompt: str = ""
+    model_id: str = ""
+    workspace: str = "."
 }
 
-test "greets" {
-    assert greet() == "hello from tuiapp\n"
+enum Msg {
+    Stream { text: str }
+    Line { text: str }
+    Done { text: str, input_tokens: u64, output_tokens: u64 }
+    Failed { text: str }
+    NewSession
+    Quit
+}
+
+priv fn agent_error_text(e: core.AgentError) -> str {
+    match e {
+        core.AgentError.Provider { error } => error.message.clone(),
+        core.AgentError.Tool { error } => error.message.clone(),
+        core.AgentError.Invalid { message } => message.clone(),
+        core.AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+priv fn agent_worker(
+    req_ch: std.sync.Channel<AgentRequest>,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, terminal.TermWakeSys, std.tasks.Tasks } {
+    loop {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let events = std.sync.Channel.unbounded<core.AgentEvent>()
+        let event_sink = events.sink()
+        let outcome = scope {
+            let forwarder = fork {
+                let forward_sink = ui_sink.share()
+                let stream = ""
+                loop {
+                    let event = events.recv() catch {
+                        std.sync.ChannelClosed { .. } => break,
+                    }
+                    match event {
+                        core.AgentEvent.TextDelta { text } => {
+                            stream.push(text)
+                            let _ = forward_sink.send(Msg.Stream { text: stream.clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.ToolCallStarted { call } => {
+                            let _ = forward_sink.send(Msg.Line { text: "• tool ${call.name}".clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.ToolCallFinished { call, output, is_error } => {
+                            let first = output.clone()
+                            let mark = if is_error { "✗" } else { "✓" }
+                            let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $first".clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.PermissionRequested { call } => {
+                            let _ = forward_sink.send(Msg.Line { text: "permission requested: ${call.name}".clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.Error { message } => {
+                            let _ = forward_sink.send(Msg.Line { text: "error: $message".clone() })
+                            let _ = waker.wake()
+                        },
+                        _ => (),
+                    }
+                }
+                std.sync.Sink.release(move forward_sink)
+            }
+            let result: std.Result<core.AgentRunResult, core.AgentError> = try {
+                .Ok(core.run_agent(req.workspace, req.model_id, [core.ChatMessage.user(req.prompt)], core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16 }, event_sink)?)
+            } catch {
+                err => .Err(err),
+            }
+            std.sync.Sink.release(move event_sink)
+            let _ = std.tasks.Task.join(move forwarder)
+            result
+        }
+        std.sync.Channel.close(events)
+        let _ = std.sync.Channel.into_vec(move events)
+        match outcome {
+            .Ok(result) => {
+                let text = if result.messages.len() > 0u64 {
+                    result.messages[result.messages.len() - 1u64].content.clone()
+                } else {
+                    "".clone()
+                }
+                let usage = result.usage
+                let _ = ui_sink.send(Msg.Done { text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens })
+            },
+            .Err(err) => {
+                let _ = ui_sink.send(Msg.Failed { text: agent_error_text(err) })
+            },
+        }
+        let _ = waker.wake()
+    }
+}
+
+priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>) {
+    let prompt = s.input.text().trim()
+    if prompt.is_empty() || s.running { return }
+    if prompt == "/new" {
+        s.messages.clear()
+        s.input.set_text("")
+        return
+    }
+    let req = AgentRequest { prompt: prompt.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone() }
+    if req_sink.try_send(move req) is .Ok(_) {
+        s.running = true
+        s.stream_open = false
+        s.messages.push("› $prompt")
+        s.input.set_text("")
+    } else {
+        s.messages.push("error: agent queue is full".clone())
+    }
+}
+
+priv fn draw(mut s: TuiState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.running { s.tick += 1u64 }
+    let status = if s.running {
+        "running ${tui.kit.spinner_glyph(s.tick, tui.kit.SpinnerStyle.Braille)}".clone()
+    } else {
+        s.model_id.clone()
+    }
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+        tui.kit.status_bar(mut v, "status", "Astracode 2.0", status)
+        v.row_keyed("body", width: .Fill, height: .Fill) { v =>
+            v.col_keyed("side", width: .fixed(24), height: .Fill, gap: 1, padding: .all(1), background: th.sunken) { v =>
+                v.text("PROJECT", foreground: th.faint.foreground, bold: true)
+                v.text(s.workspace, foreground: th.text.foreground, wrap: true)
+                v.text("SESSION", foreground: th.faint.foreground, bold: true)
+                v.text("current", foreground: th.quiet.foreground)
+                v.spacer(.fixed(1), .Fill)
+                v.text("ctrl+q quit", foreground: th.faint.foreground)
+            }
+            v.col_keyed("main", width: .Fill, height: .Fill, gap: 0) { v =>
+                v.scroll("conversation", width: .Fill, height: .Fill, gap: 1, padding: .all(1), focusable: true, offset_y: s.scroll) { v =>
+                    if s.messages.len() == 0u64 {
+                        v.text("What should Astracode build?", foreground: th.text.foreground, bold: true)
+                        v.text("Type a coding task. Enter submits; ctrl+q quits.", foreground: th.quiet.foreground, wrap: true)
+                    } else {
+                        for i in 0..s.messages.len() {
+                            let line = s.messages[i]
+                            if line.starts_with("›") {
+                                v.text(line, foreground: th.accent.foreground, bold: true, wrap: true)
+                            } else if line.starts_with("error:") {
+                                v.text(line, foreground: th.danger.foreground, wrap: true)
+                            } else {
+                                v.text(line, foreground: th.text.foreground, wrap: true)
+                            }
+                        }
+                    }
+                }
+                v.col_keyed("composer", width: .Fill, height: .fixed(5), padding: .x(1), background: th.raised) { v =>
+                    tui.text_input_themed(mut v, "prompt", mut s.input, "Ask Astracode", border: .Rounded, height: .fixed(3))
+                }
+            }
+        }
+        let hints: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "enter", label: "send" },
+            tui.kit.KeyHint { key: "shift+enter", label: "newline" },
+            tui.kit.KeyHint { key: "/new", label: "clear" },
+            tui.kit.KeyHint { key: "ctrl+q", label: "quit" },
+        ]
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
+    match msg {
+        .Stream { text } => {
+            if s.stream_open && s.messages.len() > 0u64 {
+                s.messages[s.messages.len() - 1u64] = "✻ $text"
+            } else {
+                s.messages.push("✻ $text")
+                s.stream_open = true
+            }
+            .Redraw
+        },
+        .Line { text } => { s.messages.push(text); .Redraw },
+        .Done { text, input_tokens, output_tokens } => {
+            if text.len() > 0u64 {
+                if s.stream_open && s.messages.len() > 0u64 {
+                    s.messages[s.messages.len() - 1u64] = "✻ $text"
+                } else {
+                    s.messages.push("✻ $text")
+                }
+            }
+            s.messages.push("tokens in=$input_tokens out=$output_tokens".clone())
+            s.running = false
+            s.stream_open = false
+            .Redraw
+        },
+        .Failed { text } => { s.messages.push("error: $text"); s.running = false; s.stream_open = false; .Redraw },
+        .NewSession => { s.messages.clear(); s.stream_open = false; .Redraw },
+        .Quit => .Quit,
+    }
+}
+
+priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>) -> tui.Action {
+    if ev is terminal.Event.Key { code, mods, kind } {
+        if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') { return .Quit }
+        if kind != terminal.KEY_RELEASE {
+            let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+            if action == tui.InputAction.Submit {
+                submit_prompt(mut s, req_sink)
+                return .Redraw
+            }
+            if action == tui.InputAction.Changed || action == tui.InputAction.Cancel { return .Redraw }
+        }
+    }
+    .None
+}
+
+priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let workspace = std.path.resolve(".") catch { _ => "." }
+    let model = if !config.default_model.is_empty() {
+        config.default_model.clone()
+    } else if config.models.len() > 0u64 {
+        config.models[0].model.clone()
+    } else {
+        "no model configured".clone()
+    }
+    TuiState { workspace, model_id: model }
+}
+
+priv fn run_tui(mut state: TuiState) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let config = tui.RunConfig { title: "Astracode", tick_ms: 80u64 }
+    let rt = tui.Runtime.new<Msg>(100u16, 32u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(64u64)
+    defer std.sync.Channel.release(move inbox)
+    let req_ch = std.sync.Channel.new<AgentRequest>(8u64)
+    let req_sink = req_ch.sink()
+    let ui_sink = inbox.sink()
+    let status = scope {
+        let worker = fork {
+            agent_worker(req_ch, ui_sink, waker)
+        }
+        let rc = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            draw,
+            on,
+            { mut s, ev, rx => on_event(mut s, ev, rx, req_sink) },
+        )
+        std.sync.Sink.release(move req_sink)
+        let _ = std.tasks.Task.join(move worker)
+        std.sync.Sink.release(move ui_sink)
+        std.sync.Channel.close(req_ch)
+        let _ = std.sync.Channel.into_vec(move req_ch)
+        rc
+    }
+    if status == 0i32 { 0u8 } else { 1u8 }
+}
+
+priv fn launch_with_model(mut state: TuiState, provider: core.ProviderConfig, api_key: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let policy = core.PermissionPolicy { mode: "auto" }
+    if provider.kind == "anthropic" {
+        provide { core.HostTools, core.PolicyPermissions(policy), core.AnthropicProvider(provider, api_key) } {
+            run_tui(mut state)
+        }
+    } else if provider.kind == "gemini" {
+        provide { core.HostTools, core.PolicyPermissions(policy), core.GeminiProvider(provider, api_key) } {
+            run_tui(mut state)
+        }
+    } else {
+        provide { core.HostTools, core.PolicyPermissions(policy), core.OpenAiCompatibleProvider(provider, api_key) } {
+            run_tui(mut state)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let http_config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_config), terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+        let state = initial_state()
+        let root = core.config_home()
+        let config = core.load_config_at(root) catch { _ => core.default_config() }
+        let selected: std.Result<(core.ProviderConfig, core.ModelConfig), core.ProviderError> = try {
+            .Ok(core.configured_or_env_model(config)?)
+        } catch {
+            err => .Err(err),
+        }
+        if selected is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
+                return run_tui(mut state)
+            }
+        }
+        let .Ok((provider0, model0)) = selected else { return 2u8 }
+        let provider = core.ProviderConfig {
+            id: provider0.id.clone(), kind: provider0.kind.clone(), base_url: core.provider_base_url(provider0),
+            api_key_env: provider0.api_key_env.clone(), api_key: provider0.api_key.clone(), enabled: provider0.enabled,
+        }
+        let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider)?) } catch { err => .Err(err) }
+        if key_result is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            provide { core.HostTools, core.PolicyPermissions(policy), core.UnavailableProvider(err.message) } {
+                return run_tui(mut state)
+            }
+        }
+        let .Ok(api_key) = key_result else { return 2u8 }
+        state.model_id = model0.model.clone()
+        launch_with_model(mut state, provider, api_key)
+    }
+}
+
+test "tui draw includes brand and composer" {
+    let state = TuiState { model_id: "mock-model" }
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Astracode 2.0")
+    assert app.contains("What should Astracode build?")
+    assert state.input.is_empty()
 }
