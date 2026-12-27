@@ -1,0 +1,829 @@
+namespace desktop
+
+struct DesktopState {
+    theme: ui.tokens.Theme = .Dark
+    workspace: str = "."
+    model_id: str = ""
+    models: Vec<str> = []
+    model_backend_ids: Vec<str> = []
+    model_input_costs: Vec<f64> = []
+    model_output_costs: Vec<f64> = []
+    model_context_windows: Vec<u64> = []
+    sessions: Vec<str> = []
+    selected_model: u64 = 0
+    model_open: bool = false
+    composer: ui.TextField = ui.TextField {}
+    messages: Vec<str> = []
+    running: bool = false
+    show_settings: bool = false
+    stream_open: bool = false
+    tick: u64 = 0
+    session_id: str = ""
+    config_root: str = ""
+    history: Vec<core.ChatMessage> = []
+    pending_permissions: Vec<core.PermissionRequest> = []
+    permission_mode: str = "default"
+    session_cache: Vec<core.Session> = []
+    session_seq: u64 = 0
+    latest_diff: str = ""
+    input_cost_per_million: f64 = 0.0
+    output_cost_per_million: f64 = 0.0
+    context_window: u64 = 0
+    next_run_id: u64 = 1
+    current_run_id: u64 = 0
+}
+
+enum Msg {
+    Composer { change: ui.FieldChange }
+    PromptPreset { text: str }
+    Send
+    CancelRun
+    ToggleModelMenu
+    PickModel { index: u64 }
+    OpenSession { index: u64 }
+    ToggleTheme
+    ToggleSettings
+    NewSession
+    Quit
+    Tick
+    Stream { text: str }
+    Line { text: str }
+    Done { text: str, input_tokens: u64, output_tokens: u64, cost_usd: f64, messages: Vec<core.ChatMessage> }
+    Failed { text: str }
+    Diff { text: str }
+    PermissionAllowOnce
+    PermissionAllowAlways
+    PermissionReject
+}
+
+struct AgentRequest {
+    prompt: str = ""
+    model_id: str = ""
+    workspace: str = "."
+    session_id: str = ""
+    config_root: str = ""
+    messages: Vec<core.ChatMessage> = []
+    input_cost_per_million: f64 = 0.0
+    output_cost_per_million: f64 = 0.0
+    context_window: u64 = 0
+    run_id: u64 = 0
+}
+
+linear struct PermissionUi {
+    requests: std.sync.Channel<core.PermissionRequest>,
+    response_sink: std.sync.Sink<core.PermissionDecision>,
+}
+
+fn composer_changed(move change: ui.FieldChange) -> Msg {
+    .Composer { change: move change }
+}
+
+fn pick_model(index: u64) -> Msg {
+    .PickModel { index }
+}
+
+fn chrome_theme(theme: ui.tokens.Theme) -> ui.Theme {
+    let t = match theme { .Dark => ui.Theme.dark(), .Light => ui.Theme.light() }
+    t.accent = ui.Color.from_rgb(0x2563ebu32, 1.0)
+    t
+}
+
+fn solid_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, theme: ui.tokens.Theme, move msg: Msg) {
+    let t = chrome_theme(theme)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 9.0
+        bg: .Some(t.accent)
+        hover_bg: .Some(t.accent.with_alpha(0.86))
+        pressed_bg: .Some(t.accent.with_alpha(0.72))
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        focus_for: id
+    })
+    v.button_box(key, label, .Fixed { pt: width }, .Fixed { pt: 34.0 }, st, move msg)
+}
+
+fn strip_prefix(text: str, prefix: str) -> str {
+    if text.starts_with(prefix) {
+        text[prefix.len()..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+fn message_parts(text: str) -> (str, str, str) {
+    if text.starts_with("You: ") {
+        ("user", "You", strip_prefix(text, "You: "))
+    } else if text.starts_with("Astracode error:") {
+        ("error", "Error", strip_prefix(text, "Astracode error:"))
+    } else if text.starts_with("error:") {
+        ("error", "Error", strip_prefix(text, "error:"))
+    } else if text.starts_with("Astracode: ") {
+        ("assistant", "Astracode", strip_prefix(text, "Astracode: "))
+    } else if text.starts_with("• tool ") {
+        ("tool", "Tool running", strip_prefix(text, "• tool "))
+    } else if text.starts_with("✓ ") {
+        ("tool-done", "Tool completed", strip_prefix(text, "✓ "))
+    } else if text.starts_with("✗ ") {
+        ("error", "Tool failed", strip_prefix(text, "✗ "))
+    } else if text.starts_with("user instruction added:") {
+        ("system", "Steering", strip_prefix(text, "user instruction added:"))
+    } else if text.starts_with("Permission ") {
+        ("system", "Permission", text.clone())
+    } else if text.starts_with("Cancellation ") {
+        ("error", "Cancellation", text.clone())
+    } else {
+        ("assistant", "Astracode", text.clone())
+    }
+}
+
+fn message_badge(mut v: ui.View<Msg>, label: str, color: ui.Color) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+        pad: ui.Insets.xy(7.0, 3.0)
+        radius: 999.0
+        bg: .Some(color.with_alpha(0.14))
+        border_w: 1.0
+        border: .Some(color.with_alpha(0.24))
+        color: .Some(color)
+    })
+    v.text("badge", label, st)
+}
+
+fn message_card(mut v: ui.View<Msg>, key: str, text: str, theme: ui.tokens.Theme) {
+    let t = chrome_theme(theme)
+    let parts = message_parts(text)
+    let kind = parts.0
+    let user = kind == "user"
+    let accent = t.accent
+    let green = ui.Color.from_rgb(0x22c55eu32, 1.0)
+    let red = ui.Color.from_rgb(0xef4444u32, 1.0)
+    let amber = ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    let color = if user { accent } else if kind == "tool-done" { green } else if kind == "error" { red } else if kind == "tool" { amber } else if kind == "system" { t.muted } else { accent }
+    if user {
+        v.row(key, ui.Box { w: .Fill, justify: .End }) { mut v =>
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(13.0, 10.0)
+                radius: 14.0
+                bg: .Some(accent.with_alpha(0.92))
+                color: .Some(ui.Color.srgb(255u8,255u8,255u8,1.0))
+            })
+            v.col("bubble", ui.Box { style: st, max_w: 680.0, gap: 4.0 }) { mut v =>
+                v.text("who", "YOU", v.style(ui.Style { color: .Some(ui.Color.srgb(255u8,255u8,255u8,0.68)), font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD) }))
+                v.text("text", parts.2, v.style(ui.Style { color: .Some(ui.Color.srgb(255u8,255u8,255u8,1.0)), font: ui.Font.sized(13.0, 0u8) }))
+            }
+        }
+    } else {
+        let bg = if kind == "error" {
+            ui.Color.over_srgb(t.surface, red, 0.08)
+        } else if kind == "tool" || kind == "tool-done" {
+            ui.Color.over_srgb(t.surface, color, 0.055)
+        } else if kind == "system" {
+            t.surface.with_alpha(0.62)
+        } else {
+            t.surface
+        }
+        let st = v.style(ui.Style {
+            pad: ui.Insets.xy(12.0, 10.0)
+            radius: 13.0
+            bg: .Some(bg)
+            border_w: 1.0
+            border: .Some(color.with_alpha(if kind == "assistant" { 0.22 } else { 0.38 }))
+            color: .Some(t.text)
+        })
+        v.col(key, ui.Box { style: st, w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("meta", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                message_badge(mut v, parts.1, color)
+                if kind == "tool" {
+                    v.text("pending", "awaiting result", v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(10.0, 0u8) }))
+                }
+            }
+            let mono = kind == "tool" || kind == "tool-done"
+            v.text("text", parts.2, v.style(ui.Style { color: .Some(if kind == "system" { t.muted } else { t.text }), font: ui.Font.sized(if mono { 11.5 } else { 13.0 }, if mono { ui.FACE_MONO } else { 0u8 }) }))
+        }
+    }
+}
+
+fn permission_card(mut v: ui.View<Msg>, req: core.PermissionRequest, theme: ui.tokens.Theme) {
+    let t = chrome_theme(theme)
+    let warn = ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.all(12.0)
+        radius: 12.0
+        bg: .Some(ui.Color.over_srgb(t.surface, warn, 0.10))
+        border_w: 1.0
+        border: .Some(warn.with_alpha(0.45))
+        color: .Some(t.text)
+    })
+    v.col("permission", ui.Box { style: st, gap: 8.0 }) { mut v =>
+        v.text("permission-title", "Permission required", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
+        v.text("permission-tool", "Tool: ${req.call.name}", v.style(ui.Style { color: .Some(t.text) }))
+        v.text("permission-args", req.call.arguments_json, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0u8) }))
+        v.row("permission-actions", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "allow-once", "Allow once", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }, theme, .PermissionAllowOnce)
+            ui.kit.button(mut v, "allow-always", "Always allow", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }, theme, .PermissionAllowAlways)
+            ui.kit.button(mut v, "reject", "Reject", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 8.0 }, theme, .PermissionReject)
+        }
+    }
+}
+
+fn draw(s: DesktopState, mut v: ui.View<Msg>) {
+    let t = chrome_theme(s.theme)
+    let root_bg = v.style(ui.Style { bg: .Some(t.bg) })
+    let sidebar_bg = v.style(ui.Style { bg: .Some(t.surface.with_alpha(0.72)), border_w: 1.0, border: .Some(t.border.with_alpha(0.45)) })
+    let panel_bg = v.style(ui.Style { bg: .Some(t.surface.with_alpha(0.36)), radius: 14.0, border_w: 1.0, border: .Some(t.border.with_alpha(0.45)) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, 0u8) })
+    let small_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0u8) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_bg }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(272.0), h: .Fill, pad: ui.Insets.all(14.0), gap: 14.0, style: sidebar_bg }) { mut v =>
+            v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let logo_st = v.style(ui.Style { radius: 8.0, bg: .Some(t.accent), color: .Some(ui.Color.srgb(255u8,255u8,255u8,1.0)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(7.0, 4.0) })
+                v.text("mark", "A", logo_st)
+                v.text("name", "Astracode", title_st)
+            }
+            solid_button(mut v, "new", "New session", 236.0, s.theme, .NewSession)
+            v.text("projects-label", "PROJECT", small_st)
+            v.col("project-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 3.0 }) { mut v =>
+                v.text("project-name", s.workspace, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                v.text("project-kind", "Current workspace", muted_st)
+            }
+            v.text("sessions-label", "SESSIONS", small_st)
+            v.scroll("sessions", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                if s.sessions.len() == 0u64 {
+                    v.text("empty", "No saved sessions", muted_st)
+                } else {
+                    for i in 0..s.sessions.len() {
+                        let session_title = if i < s.session_cache.len() && !s.session_cache[i].title.is_empty() { s.session_cache[i].title.clone() } else { s.sessions[i].clone() }
+                        let current = s.session_cache.len() > i && s.session_cache[i].id == s.session_id
+                        let row_st = v.style(ui.Style {
+                            pad: ui.Insets.xy(9.0, 7.0)
+                            radius: 8.0
+                            bg: .Some(if current { t.accent.with_alpha(0.12) } else { t.surface.with_alpha(0.34) })
+                            border_w: 1.0
+                            border: .Some(if current { t.accent.with_alpha(0.30) } else { t.border.with_alpha(0.28) })
+                            color: .Some(if current { t.text } else { t.muted })
+                            font: ui.Font.sized(11.0, if current { ui.FACE_SEMIBOLD } else { 0u8 })
+                        })
+                        v.text("s$i", session_title, row_st)
+                        v.on_click(.OpenSession { index: i })
+                    }
+                }
+            }
+            ui.kit.button(mut v, "settings", "Settings", ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 8.0 }, s.theme, .ToggleSettings)
+        }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(22.0, 16.0), gap: 14.0 }) { mut v =>
+            v.row("topbar", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.col("titlebox", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("title", "Autonomous coding session", title_st)
+                    v.text("subtitle", "Blood native desktop • shared core engine", muted_st)
+                }
+                v.spacer("middle", .Fill, .Fill)
+                let model_names: [str] = s.models.view_of()
+                ui.kit.select(mut v, "model", "Select model", model_names, .Some(s.selected_model), s.model_open, s.theme, .ToggleModelMenu, pick_model)
+                ui.kit.button(mut v, "theme", match s.theme { .Dark => "Light", .Light => "Dark" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 9.0 }, s.theme, .ToggleTheme)
+            }
+            if s.running {
+                let pulse = 0.68 + 0.22 * std.f32.sin((s.tick % 40u64).to_f32() * 0.35)
+                let activity_bg = v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.10 + pulse * 0.08)), radius: 999.0, border_w: 1.0, border: .Some(t.accent.with_alpha(0.22 + pulse * 0.18)), pad: ui.Insets.xy(10.0, 6.0) })
+                v.row("activity", ui.Box { style: activity_bg, align: .Center, gap: 8.0 }) { mut v =>
+                    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                    let frame = frames[(s.tick / 2u64) % frames.len()]
+                    v.text("activity-spin", frame, v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.text("activity-label", "Agent is working — streaming, tools, and approvals update live", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, 0u8) }))
+                }
+            }
+            v.col("conversation-shell", ui.Box { w: .Fill, h: .Fill, style: panel_bg, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.scroll("conversation", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                    if s.messages.len() == 0u64 {
+                        v.col("welcome", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                            v.text("welcome-title", "What should Astracode build?", title_st)
+                            v.text("welcome-copy", "Ask for a code change, inspection, test run, or repair. The desktop, CLI, and TUI share the same core engine.", muted_st)
+                            v.row("quick-actions", ui.Box { gap: 8.0 }) { mut v =>
+                                ui.kit.button(mut v, "qa-inspect", "Inspect repo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 999.0 }, s.theme, .PromptPreset { text: "Inspect this repository, summarize its architecture, and identify the safest next improvement.".clone() })
+                                ui.kit.button(mut v, "qa-test", "Run tests", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 999.0 }, s.theme, .PromptPreset { text: "Run the relevant test suite, diagnose failures, and fix what is broken.".clone() })
+                                ui.kit.button(mut v, "qa-feature", "Implement feature", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 999.0 }, s.theme, .PromptPreset { text: "Implement the next missing product feature end to end and verify it.".clone() })
+                            }
+                        }
+                    } else {
+                        for i in 0..s.messages.len() {
+                            message_card(mut v, "m$i", s.messages[i], s.theme)
+                        }
+                    }
+                }
+            }
+            let diff_h = v.spring("diff-panel-height", if s.latest_diff.is_empty() { 0.0 } else { 150.0 }, ui.motion.SETTLE)
+            if diff_h > 1.0 {
+                v.col("diff-panel", ui.Box { w: .Fill, h: .Fixed(diff_h), style: panel_bg, pad: ui.Insets.all(10.0), gap: 6.0 }) { mut v =>
+                    v.text("diff-title", "Diff review", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.scroll("diff-scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+                        let diff_lines = std.text.split(s.latest_diff, "\n")
+                        let added = ui.Color.from_rgb(0x22c55eu32, 1.0)
+                        let removed = ui.Color.from_rgb(0xef4444u32, 1.0)
+                        let range = ui.Color.from_rgb(0x38bdf8u32, 1.0)
+                        for i in 0..diff_lines.len() {
+                            let line = diff_lines[i]
+                            let color = if line.starts_with("+") && !line.starts_with("+++") {
+                                added
+                            } else if line.starts_with("-") && !line.starts_with("---") {
+                                removed
+                            } else if line.starts_with("@@") {
+                                range
+                            } else {
+                                t.text
+                            }
+                            v.text("dl$i", line, v.style(ui.Style { color: .Some(color), font: ui.Font.sized(11.0, ui.FACE_MONO) }))
+                        }
+                    }
+                }
+            }
+            let perm_h = v.spring("permission-height", if s.pending_permissions.len() > 0u64 { 132.0 } else { 0.0 }, ui.motion.SETTLE)
+            if perm_h > 1.0 && s.pending_permissions.len() > 0u64 {
+                v.col("permission-shell", ui.Box { w: .Fill, h: .Fixed(perm_h) }) { mut v =>
+                    permission_card(mut v, s.pending_permissions[0u64], s.theme)
+                }
+            }
+            v.row("composer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.field(mut v, "prompt", "Ask Astracode", s.composer, s.theme, composer_changed)
+                solid_button(mut v, "send", if s.running { "Steer" } else { "Send" }, 96.0, s.theme, .Send)
+                if s.running {
+                    ui.kit.button(mut v, "cancel-run", "Cancel", ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 9.0 }, s.theme, .CancelRun)
+                }
+            }
+        }
+        let settings_w = v.spring("settings-panel-width", if s.show_settings { 252.0 } else { 0.0 }, ui.motion.SETTLE)
+        if settings_w > 1.0 {
+            v.col("settings-panel", ui.Box { w: .Fixed(settings_w), h: .Fill, pad: ui.Insets.all(16.0), gap: 14.0, style: sidebar_bg }) { mut v =>
+                v.text("settings-title", "Settings", title_st)
+                v.text("settings-model-label", "MODEL", small_st)
+                v.col("settings-model-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                    v.text("settings-model", s.model_id, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.text("settings-model-note", "Dynamic provider routing is active in this build", muted_st)
+                }
+                v.text("settings-permission-label", "PERMISSIONS", small_st)
+                v.col("settings-permission-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                    v.text("settings-permission", s.permission_mode, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                    v.text("settings-permission-note", "Interactive approvals are enforced by the shared core", muted_st)
+                }
+                v.text("settings-session-label", "SESSION", small_st)
+                v.col("settings-session-card", ui.Box { style: panel_bg, pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                    v.text("settings-session", s.session_id, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+                    v.text("settings-workspace", s.workspace, muted_st)
+                }
+                v.spacer("settings-grow", .Fill, .Fill)
+                ui.kit.button(mut v, "close-settings", "Close settings", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 9.0 }, s.theme, .ToggleSettings)
+            }
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+}
+
+fn desktop_agent_worker(
+    req_ch: std.sync.Channel<AgentRequest>,
+    ui_sink: std.sync.Sink<Msg>,
+    cancel_ch: std.sync.Channel<u64>,
+    steer_ch: std.sync.Channel<str>,
+) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, std.tasks.Tasks, std.sys.Fs } {
+    loop {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let events = std.sync.Channel.unbounded<core.AgentEvent>()
+        let event_sink = events.sink()
+        let outcome = scope {
+            let forwarder = fork {
+                let forward_sink = ui_sink.share()
+                let stream = ""
+                loop {
+                    let event = events.recv() catch {
+                        std.sync.ChannelClosed { .. } => break,
+                    }
+                    match event {
+                        core.AgentEvent.TextDelta { text } => {
+                            stream.push(text)
+                            let _ = forward_sink.send(Msg.Stream { text: stream.clone() })
+                        },
+                        core.AgentEvent.ToolCallStarted { call } => {
+                            let _ = forward_sink.send(Msg.Line { text: "• tool ${call.name}".clone() })
+                        },
+                        core.AgentEvent.ToolCallFinished { call, output, is_error } => {
+                            let mark = if is_error { "✗" } else { "✓" }
+                            let diff_text = core.json_field_or_empty(output, "diff")
+                            if diff_text.is_empty() {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $output".clone() })
+                            } else {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: file updated".clone() })
+                                let _ = forward_sink.send(Msg.Diff { text: diff_text })
+                            }
+                        },
+                        core.AgentEvent.UserSteered { text } => {
+                            let _ = forward_sink.send(Msg.Line { text: "user instruction added: $text".clone() })
+                        },
+                        core.AgentEvent.Error { message } => {
+                            let _ = forward_sink.send(Msg.Line { text: "error: $message".clone() })
+                        },
+                        _ => (),
+                    }
+                }
+                std.sync.Sink.release(move forward_sink)
+            }
+            let result: std.Result<core.AgentRunResult, core.AgentError> = try {
+                .Ok(core.run_agent_with_control(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16, system_prompt: core.compose_system_prompt(req.workspace, req.config_root, ""), input_cost_per_million: req.input_cost_per_million, output_cost_per_million: req.output_cost_per_million, context_token_limit: (req.context_window * 8u64) / 10u64 }, cancel_ch, req.run_id, steer_ch, event_sink)?)
+            } catch {
+                err => .Err(err),
+            }
+            std.sync.Sink.release(move event_sink)
+            let _ = std.tasks.Task.join(move forwarder)
+            result
+        }
+        std.sync.Channel.close(events)
+        let _ = std.sync.Channel.into_vec(move events)
+        match outcome {
+            .Ok(result) => {
+                let text = if result.messages.len() > 0u64 {
+                    result.messages[result.messages.len() - 1u64].content.clone()
+                } else {
+                    "".clone()
+                }
+                let usage = result.usage
+                let session = core.Session {
+                    id: req.session_id.clone(), workspace: req.workspace.clone(), title: req.prompt.clone(), model: req.model_id.clone(),
+                    messages: result.messages.clone(), total_usage: usage.clone(),
+                }
+                let _ = try { core.save_session_at(req.config_root, session)? } catch { core.StoreError { .. } => () }
+                let _ = ui_sink.send(Msg.Done { text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, cost_usd: usage.cost_usd, messages: result.messages.clone() })
+            },
+            .Err(err) => {
+                let _ = ui_sink.send(Msg.Failed { text: desktop_agent_error_text(err) })
+            },
+        }
+    }
+}
+
+fn apply_agent_update(mut s: DesktopState, move msg: Msg) {
+    match msg {
+        .Stream { text } => {
+            if s.stream_open && s.messages.len() > 0u64 {
+                s.messages[s.messages.len() - 1u64] = "Astracode: $text"
+            } else {
+                s.messages.push("Astracode: $text")
+                s.stream_open = true
+            }
+        },
+        .Line { text } => s.messages.push(text),
+        .Done { text, input_tokens, output_tokens, cost_usd, messages } => {
+            s.history = messages.clone()
+            if text.len() > 0u64 {
+                if s.stream_open && s.messages.len() > 0u64 {
+                    s.messages[s.messages.len() - 1u64] = "Astracode: $text"
+                } else {
+                    s.messages.push("Astracode: $text")
+                }
+            }
+            if cost_usd > 0.0 {
+                s.messages.push("Tokens: input=$input_tokens output=$output_tokens cost_usd=$cost_usd".clone())
+            } else {
+                s.messages.push("Tokens: input=$input_tokens output=$output_tokens".clone())
+            }
+            s.running = false
+            s.stream_open = false
+        },
+        .Failed { text } => {
+            s.messages.push("Astracode error: $text")
+            s.running = false
+            s.stream_open = false
+        },
+        .Diff { text } => {
+            s.latest_diff = text.clone()
+        },
+        _ => (),
+    }
+}
+
+fn desktop_agent_error_text(e: core.AgentError) -> str {
+    match e {
+        core.AgentError.Provider { error } => error.message.clone(),
+        core.AgentError.Tool { error } => error.message.clone(),
+        core.AgentError.Invalid { message } => message.clone(),
+        core.AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+fn append_history_view(mut s: DesktopState, messages: Vec<core.ChatMessage>) {
+    s.messages.clear()
+    for m in messages {
+        if m.role == "user" {
+            s.messages.push("You: ${m.content}")
+        } else if m.role == "assistant" {
+            if !m.content.is_empty() {
+                s.messages.push("Astracode: ${m.content}")
+            }
+            for call in m.tool_calls {
+                s.messages.push("• tool ${call.name}".clone())
+            }
+        } else if m.role == "tool" {
+            s.messages.push("✓ ${m.name}: ${m.content}")
+        }
+    }
+    s.stream_open = false
+}
+
+fn drain_agent_updates(mut s: DesktopState, ui_ch: std.sync.Channel<Msg>) {
+    loop {
+        let next = ui_ch.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(update) = next else { break }
+        apply_agent_update(mut s, move update)
+    }
+}
+
+fn drain_permission_requests(mut s: DesktopState, perm: PermissionUi) {
+    loop {
+        let next = perm.requests.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(req) = next else { break }
+        s.pending_permissions.push(req)
+    }
+}
+
+fn answer_permission(mut s: DesktopState, perm: PermissionUi, move decision: core.PermissionDecision) {
+    if s.pending_permissions.len() == 0u64 { return }
+    let _req = s.pending_permissions.remove(0u64) catch { std.NotFound {} => return }
+    let _ = perm.response_sink.try_send(move decision)
+}
+
+fn on(
+    mut s: DesktopState,
+    move msg: Msg,
+    move cmds: ui.Cmds<Msg>,
+    req_sink: std.sync.Sink<AgentRequest>,
+    ui_ch: std.sync.Channel<Msg>,
+    perm: PermissionUi,
+    cancel_sink: std.sync.Sink<u64>,
+    steer_sink: std.sync.Sink<str>,
+) -> ui.Cmds<Msg> {
+    match msg {
+        .Composer { change } => { let _ = s.composer.apply_change(change) }
+        .PromptPreset { text } => {
+            s.composer.set(text)
+        }
+        .Send => {
+            let text = s.composer.value.trim()
+            if !text.is_empty() && s.running {
+                if steer_sink.try_send(text.clone()) is .Ok(_) {
+                    s.messages.push("You: $text")
+                    s.composer.set("")
+                    cmds.after(std.time.millis(80i64), .Tick)
+                } else {
+                    s.messages.push("Astracode error: steering queue is unavailable".clone())
+                }
+            } else if !text.is_empty() {
+                s.history.push(core.ChatMessage.user(text.clone()))
+                let req = AgentRequest {
+                    prompt: text.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone(),
+                    session_id: s.session_id.clone(), config_root: s.config_root.clone(), messages: s.history.clone(), input_cost_per_million: s.input_cost_per_million, output_cost_per_million: s.output_cost_per_million, context_window: s.context_window, run_id: s.next_run_id,
+                }
+                if req_sink.try_send(move req) is .Ok(_) {
+                    s.current_run_id = s.next_run_id
+                    s.next_run_id += 1u64
+                    s.running = true
+                    s.stream_open = false
+                    s.messages.push("You: $text")
+                    s.composer.set("")
+                    cmds.after(std.time.millis(80i64), .Tick)
+                } else {
+                    let _ = try { s.history.pop()? } catch { std.NotFound {} => core.ChatMessage.user("") }
+                    s.messages.push("Astracode error: agent queue is full".clone())
+                }
+            }
+        }
+        .Tick => {
+            s.tick += 1u64
+            drain_agent_updates(mut s, ui_ch)
+            drain_permission_requests(mut s, perm)
+            if s.running { cmds.after(std.time.millis(80i64), .Tick) }
+        }
+        .Stream { .. } | .Line { .. } | .Done { .. } | .Failed { .. } | .Diff { .. } => apply_agent_update(mut s, move msg),
+        .PermissionAllowOnce => {
+            answer_permission(mut s, perm, core.PermissionDecision.Allow)
+            s.messages.push("Permission allowed once.".clone())
+        }
+        .PermissionAllowAlways => {
+            answer_permission(mut s, perm, core.PermissionDecision.AllowForSession)
+            s.messages.push("Permission allowed for this session.".clone())
+        }
+        .PermissionReject => {
+            answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "rejected by user".clone() })
+            s.messages.push("Permission rejected.".clone())
+        }
+        .CancelRun => {
+            if s.running {
+                let _ = cancel_sink.try_send(s.current_run_id)
+                if s.pending_permissions.len() > 0u64 {
+                    answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "cancelled by user".clone() })
+                }
+                s.messages.push("Cancellation requested; the agent will stop at the next safe point.".clone())
+            }
+        }
+        .ToggleModelMenu => { s.model_open = !s.model_open }
+        .PickModel { index } => {
+            s.selected_model = index
+            s.model_open = false
+            if index < s.model_backend_ids.len() && !s.model_backend_ids[index].is_empty() {
+                s.model_id = s.model_backend_ids[index].clone()
+                s.input_cost_per_million = s.model_input_costs[index]
+                s.output_cost_per_million = s.model_output_costs[index]
+                s.context_window = s.model_context_windows[index]
+            }
+        }
+        .OpenSession { index } => {
+            if index < s.sessions.len() {
+                if index < s.session_cache.len() {
+                    let loaded = s.session_cache[index]
+                    s.session_id = loaded.id.clone()
+                    if !loaded.model.is_empty() { s.model_id = loaded.model.clone() }
+                    s.history = loaded.messages.clone()
+                    append_history_view(mut s, loaded.messages.clone())
+                    s.latest_diff = ""
+                    s.running = false
+                }
+            }
+        }
+        .ToggleTheme => { s.theme = match s.theme { .Dark => .Light, .Light => .Dark } }
+        .ToggleSettings => { s.show_settings = !s.show_settings }
+        .NewSession => {
+            s.messages.clear()
+            s.composer.set("")
+            s.history.clear()
+            s.stream_open = false
+            s.latest_diff = ""
+            s.session_seq += 1u64
+            s.session_id = "${s.session_id}-${s.session_seq}".clone()
+        }
+        .Quit => {
+            if s.running { let _ = cancel_sink.try_send(s.current_run_id) }
+            if s.pending_permissions.len() > 0u64 {
+                answer_permission(mut s, perm, core.PermissionDecision.Deny { reason: "window closed".clone() })
+            }
+            cmds.quit()
+        }
+    }
+    move cmds
+}
+
+fn load_state() -> DesktopState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let models: Vec<str> = []
+    let model_backend_ids: Vec<str> = []
+    let model_input_costs: Vec<f64> = []
+    let model_output_costs: Vec<f64> = []
+    let model_context_windows: Vec<u64> = []
+    for m in config.models {
+        if m.enabled {
+            models.push(if m.display_name.is_empty() { m.id.clone() } else { m.display_name.clone() })
+            model_backend_ids.push(m.model.clone())
+            model_input_costs.push(m.input_cost_per_million)
+            model_output_costs.push(m.output_cost_per_million)
+            model_context_windows.push(m.context_window)
+        }
+    }
+    let workspace = std.path.resolve(".") catch { _ => "." }
+    let session_ids = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    let sessions: Vec<str> = []
+    let session_cache: Vec<core.Session> = []
+    for id in session_ids {
+        let loaded: std.Result<core.Session, core.StoreError> = try {
+            .Ok(core.load_session_at(root, workspace, id)?)
+        } catch {
+            err => .Err(err),
+        }
+        if loaded is .Ok(session) {
+            sessions.push(id.clone())
+            session_cache.push(session)
+        }
+    }
+    if models.len() == 0u64 {
+        models.push("No model configured".clone())
+        model_backend_ids.push("".clone())
+        model_input_costs.push(0.0)
+        model_output_costs.push(0.0)
+        model_context_windows.push(0u64)
+    }
+    let now = std.sys.Clock.now()
+    DesktopState { workspace, models: move models, model_backend_ids: move model_backend_ids, model_input_costs: move model_input_costs, model_output_costs: move model_output_costs, model_context_windows: move model_context_windows, sessions: sessions.clone(), session_id: "s$now".clone(), config_root: root.clone(), permission_mode: config.permission_mode.clone(), session_cache: move session_cache }
+}
+
+fn run_ui(move state: DesktopState, move perm: PermissionUi) -> u8
+    needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let req_ch = std.sync.Channel.new<AgentRequest>(8u64)
+    let req_sink = req_ch.sink()
+    let ui_ch = std.sync.Channel.new<Msg>(64u64)
+    let ui_sink = ui_ch.sink()
+    let cancel_ch = std.sync.Channel.unbounded<u64>()
+    let cancel_sink = cancel_ch.sink()
+    let steer_ch = std.sync.Channel.unbounded<str>()
+    let steer_sink = steer_ch.sink()
+    scope {
+        let worker = fork {
+            desktop_agent_worker(req_ch, ui_sink, cancel_ch, steer_ch)
+        }
+        let rc = ui.run("Astracode", 980.0, 680.0, move state, draw, { mut s, move msg, move cmds =>
+            on(mut s, move msg, move cmds, req_sink, ui_ch, perm, cancel_sink, steer_sink)
+        })
+        std.sync.Sink.release(move req_sink)
+        let _ = std.tasks.Task.join(move worker)
+        std.sync.Sink.release(move ui_sink)
+        std.sync.Sink.release(move cancel_sink)
+        std.sync.Sink.release(move steer_sink)
+        let PermissionUi { requests: perm_requests, response_sink: perm_response_sink } = move perm
+        std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(ui_ch)
+        std.sync.Channel.close(cancel_ch)
+        std.sync.Channel.close(steer_ch)
+        std.sync.Sink.release(move perm_response_sink)
+        std.sync.Channel.close(perm_requests)
+        let _ = std.sync.Channel.into_vec(move req_ch)
+        let _ = std.sync.Channel.into_vec(move ui_ch)
+        let _ = std.sync.Channel.into_vec(move cancel_ch)
+        let _ = std.sync.Channel.into_vec(move steer_ch)
+        let _ = std.sync.Channel.into_vec(move perm_requests)
+        rc
+    }
+}
+
+fn launch_with_router(move state: DesktopState, move config: core.AstraConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, ui.WindowHost }
+{
+    let policy = core.PermissionPolicy { mode: state.permission_mode.clone() }
+    let permission_requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let permission_responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let permission_request_sink = permission_requests.sink()
+    let permission_response_sink = permission_responses.sink()
+    let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
+    provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
+        run_ui(move state, move perm)
+    }
+}
+
+fn readonly_permission_ui() -> (PermissionUi, std.sync.Shared<std.sync.Mutex<core.PermissionChannelEnds>>) {
+    let requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let request_sink = requests.sink()
+    let response_sink = responses.sink()
+    let perm = PermissionUi { requests: move requests, response_sink: response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(request_sink, move responses))
+    (move perm, move ends)
+}
+
+pub fn main() -> u8 {
+    let http_config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_config), ui.WindowHost } {
+        let state = load_state()
+        let root = core.config_home()
+        let config = core.load_config_at(root) catch { _ => core.default_config() }
+        let selected: std.Result<(core.ProviderConfig, core.ModelConfig), core.ProviderError> = try {
+            .Ok(core.configured_or_env_model(config)?)
+        } catch {
+            err => .Err(err),
+        }
+        if selected is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            let parts = readonly_permission_ui()
+            provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_ui(move state, move parts.0)
+            }
+        }
+        let .Ok((provider0, model0)) = selected else { return 2u8 }
+        let provider = core.ProviderConfig {
+            id: provider0.id.clone(), kind: provider0.kind.clone(), base_url: core.provider_base_url(provider0),
+            api_key_env: provider0.api_key_env.clone(), api_key: provider0.api_key.clone(), enabled: provider0.enabled,
+        }
+        let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider)?) } catch { err => .Err(err) }
+        if key_result is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            let parts = readonly_permission_ui()
+            provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_ui(move state, move parts.0)
+            }
+        }
+        let .Ok(api_key) = key_result else { return 2u8 }
+        state.model_id = model0.model.clone()
+        state.input_cost_per_million = model0.input_cost_per_million
+        state.output_cost_per_million = model0.output_cost_per_million
+        state.context_window = model0.context_window
+        if state.models.len() == 1u64 && state.models[0] == "No model configured" {
+            state.models[0] = model0.id.clone()
+        }
+        if state.model_backend_ids.len() == 1u64 && state.model_backend_ids[0].is_empty() {
+            state.model_backend_ids[0] = model0.model.clone()
+        }
+        let routed_config = core.ensure_model_route(move config, provider, model0.clone(), move api_key)
+        let resolved_config = core.resolve_config_api_keys(move routed_config)
+        launch_with_router(move state, move resolved_config)
+    }
+}

@@ -1,0 +1,132 @@
+namespace core
+
+pub struct ProjectInstructions {
+    pub text: str = "",
+    pub files: Vec<str> = [],
+}
+
+fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => return .None,
+    }
+    .Some(text)
+}
+
+fn append_instruction_file(mut out: ProjectInstructions, path: str) needs { std.sys.Fs } {
+    if read_text_optional(path) is .Some(text) {
+        if !out.text.is_empty() { out.text.push("\n\n") }
+        out.text.push("<project_instructions path=\"$path\">\n")
+        out.text.push(text)
+        out.text.push("\n</project_instructions>")
+        out.files.push(path.clone())
+    }
+}
+
+fn append_rules_dir(mut out: ProjectInstructions, dir: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".md") {
+            append_instruction_file(mut out, std.path.join(dir, e.name))
+        }
+    }
+}
+
+fn parent_or_empty(path: str) -> str {
+    std.path.parent(path) catch { _ => "" }
+}
+
+pub fn workspace_chain(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = std.path.resolve(workspace) catch { _ => workspace.clone() }
+    let chain: Vec<str> = []
+    let cur = root.clone()
+    loop {
+        chain.push(cur.clone())
+        let parent = parent_or_empty(cur)
+        if parent.is_empty() || parent == cur { break }
+        cur = parent.clone()
+    }
+    chain.reverse()
+    chain
+}
+
+/// Loads Astracode/Claude/Cursor-style project instructions. User rules load
+/// first, then repository or directory rules from the filesystem root down to
+/// the workspace so deeper instructions take precedence. This is intentionally
+/// file-based and deterministic; no network or vendor service is involved.
+pub fn load_project_instructions(workspace: str, config_root: str) -> ProjectInstructions needs { std.sys.Fs } {
+    let out = ProjectInstructions {}
+    append_rules_dir(mut out, std.path.join(config_root, "rules"))
+
+    let chain = workspace_chain(workspace)
+
+    let names = ["Agents.md", "Claude.md", "CLAUDE.md", "CLAUDE.local.md", "AGENT.md", "AGENTS.md"]
+    for dir in chain {
+        for name in names {
+            append_instruction_file(mut out, std.path.join(dir, name))
+        }
+        append_rules_dir(mut out, std.path.join(dir, ".astra/rules"))
+        append_rules_dir(mut out, std.path.join(dir, ".agents/rules"))
+        append_rules_dir(mut out, std.path.join(dir, ".claude/rules"))
+        append_rules_dir(mut out, std.path.join(dir, ".cursor/rules"))
+        append_instruction_file(mut out, std.path.join(dir, ".claude/CLAUDE.md"))
+        append_instruction_file(mut out, std.path.join(dir, ".claude/CLAUDE.local.md"))
+    }
+    out
+}
+
+/// Composes the runtime system prompt from the product baseline, project
+/// instructions, and an optional caller-supplied suffix. The baseline stays
+/// concise because detailed tool schemas are sent through the tool API.
+pub fn compose_system_prompt(workspace: str, config_root: str, extra: str) -> str needs { std.sys.Fs } {
+    let instructions = load_project_instructions(workspace, config_root)
+    let prompt = "You are Astracode, an autonomous coding agent. Use tools deliberately, keep changes inside the workspace, verify work with tests or commands when useful, and report concrete outcomes.".clone()
+    if !instructions.text.is_empty() {
+        prompt.push("\n\n")
+        prompt.push(instructions.text)
+    }
+    if !extra.is_empty() {
+        prompt.push("\n\n<human_rules>\n")
+        prompt.push(extra)
+        prompt.push("\n</human_rules>")
+    }
+    prompt
+}
+
+test "project instructions load home rules then deeper project rules" {
+    provide { std.sys.MemFs } {
+        let base = "/tmp/astracode-instructions-test"
+        let ws = "$base/project/sub"
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$home/rules")?
+        std.sys.Fs.make_dir_all("$ws/.astra/rules")?
+        std.sys.write_text("$home/rules/user.md", "user rule")?
+        std.sys.write_text("$base/project/AGENTS.md", "root rule")?
+        std.sys.write_text("$ws/.astra/rules/local.md", "local rule")?
+        let loaded = load_project_instructions(ws, home)
+        assert loaded.files.len() == 3u64
+        assert loaded.text.contains("user rule")
+        assert loaded.text.contains("root rule")
+        assert loaded.text.contains("local rule")
+        assert loaded.text.find("user rule")? < loaded.text.find("root rule")?
+        assert loaded.text.find("root rule")? < loaded.text.find("local rule")?
+    }
+}
+
+test "path parents walk to root" {
+    assert std.path.parent("/repo/sub")? == "/repo"
+    assert std.path.parent("/repo")? == "/"
+    let root_parent = try { let _ = std.path.parent("/")?; "value" } catch { std.NotFound { .. } => "missing" }
+    assert root_parent == "missing"
+}
+
+test "workspace chain walks upward" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        let chain = workspace_chain("/repo/sub")
+        assert chain.len() == 3u64
+        assert chain[0] == "/"
+        assert chain[1] == "/repo"
+        assert chain[2] == "/repo/sub"
+    }
+}
+

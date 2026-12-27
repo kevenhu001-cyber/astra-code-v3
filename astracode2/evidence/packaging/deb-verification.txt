@@ -1,0 +1,16 @@
+ new Debian package, version 2.0.
+ size 6356062 bytes: control archive=317 bytes.
+     307 bytes,     9 lines      control              
+ Package: astracode
+ Version: 0.1.0
+ Section: devel
+ Priority: optional
+ Architecture: amd64
+ Maintainer: Astracode contributors
+ Description: Native AI coding agent written in Blood
+  Includes the Astracode CLI, TUI, native desktop application, and bundled
+  wgpu-native runtime used by the Linux desktop renderer.
+---
+astracode 0.1.0
+---
+	libwgpu_native.so => /tmp/debtest/opt/astracode/lib/libwgpu_native.so (0x0000785be9000000)

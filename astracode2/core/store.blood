@@ -1,0 +1,224 @@
+namespace core
+
+pub struct StoreError {
+    pub message: str,
+    pub path: str = "",
+}
+
+pub fn StoreError.io(path: str, e: std.sys.IoError) -> StoreError {
+    StoreError { message: "$e", path: path.clone() }
+}
+
+pub fn StoreError.json(path: str, e: std.json.Bad) -> StoreError {
+    StoreError { message: e.format(), path: path.clone() }
+}
+
+@overflow(wrap)
+pub fn fnv1a64(s: str) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() {
+        hash = (hash ^ s.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    hash
+}
+
+pub fn hex64(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in 0..16u64 {
+        let v = (n >> ((15u64 - shift) * 4u64)) & 0xfu64
+        out.push(digits[v..v + 1u64])
+    }
+    out
+}
+
+pub fn workspace_key(workspace: str) -> str {
+    hex64(fnv1a64(std.path.normalize(workspace)))
+}
+
+pub fn config_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ASTRACODE_HOME") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return std.path.join(home, ".astracode")
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(home) {
+        return std.path.join(home, ".astracode")
+    }
+    ".astracode"
+}
+
+pub fn config_path_at(root: str) -> str {
+    std.path.join(root, "config.json")
+}
+
+pub fn sessions_dir_at(root: str, workspace: str) -> str {
+    std.path.join(std.path.join(root, "sessions"), workspace_key(workspace))
+}
+
+pub fn default_config() -> AstraConfig {
+    AstraConfig {}
+}
+
+pub fn load_config_at(root: str) -> AstraConfig needs { std.sys.Fs } fails { StoreError } {
+    let path = config_path_at(root)
+    if !(std.sys.Fs.exists(path) catch { e => fail StoreError.io(path, e) }) {
+        return default_config()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail StoreError { message: "I/O error", path: path.clone() },
+        std.Malformed { .. } => fail StoreError { message: "file is not valid UTF-8", path: path.clone() },
+    }
+    std.json.decode<AstraConfig>(text) catch { e => fail StoreError.json(path, e) }
+}
+
+pub fn save_config_at(root: str, config: AstraConfig) needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.make_dir_all(root) catch { e => fail StoreError.io(root, e) }
+    let path = config_path_at(root)
+    std.sys.write_text(path, std.json.encode_pretty(config)) catch { e => fail StoreError.io(path, e) }
+}
+
+pub fn session_path_at(root: str, workspace: str, session_id: str) -> str {
+    std.path.join(sessions_dir_at(root, workspace), "$session_id.json")
+}
+
+pub fn save_session_at(root: str, session: Session) needs { std.sys.Fs } fails { StoreError } {
+    let dir = sessions_dir_at(root, session.workspace)
+    std.sys.Fs.make_dir_all(dir) catch { e => fail StoreError.io(dir, e) }
+    let path = session_path_at(root, session.workspace, session.id)
+    std.sys.write_text(path, std.json.encode_pretty(session)) catch { e => fail StoreError.io(path, e) }
+}
+
+pub fn load_session_at(root: str, workspace: str, session_id: str) -> Session needs { std.sys.Fs } fails { StoreError } {
+    let path = session_path_at(root, workspace, session_id)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail StoreError { message: "I/O error", path: path.clone() },
+        std.Malformed { .. } => fail StoreError { message: "file is not valid UTF-8", path: path.clone() },
+    }
+    std.json.decode<Session>(text) catch { e => fail StoreError.json(path, e) }
+}
+
+pub fn list_session_ids_at(root: str, workspace: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let dir = sessions_dir_at(root, workspace)
+    if !(std.sys.Fs.exists(dir) catch { e => fail StoreError.io(dir, e) }) {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir) catch { e => fail StoreError.io(dir, e) }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") {
+            out.push(e.name[0..e.name.len() - 5u64].clone())
+        }
+    }
+    out
+}
+
+pub fn upsert_provider(move config: AstraConfig, provider: ProviderConfig) -> AstraConfig {
+    for i in 0..config.providers.len() {
+        if config.providers[i].id == provider.id {
+            config.providers[i] = provider.clone()
+            return config
+        }
+    }
+    config.providers.push(provider.clone())
+    config
+}
+
+pub fn upsert_model(move config: AstraConfig, model: ModelConfig) -> AstraConfig {
+    for i in 0..config.models.len() {
+        if config.models[i].id == model.id {
+            config.models[i] = model.clone()
+            return config
+        }
+    }
+    config.models.push(model.clone())
+    config
+}
+
+pub fn remove_model(move config: AstraConfig, id: str) -> AstraConfig {
+    let kept: Vec<ModelConfig> = []
+    for i in 0..config.models.len() {
+        if config.models[i].id != id {
+            kept.push(config.models[i].clone())
+        }
+    }
+    config.models = move kept
+    if config.default_model == id {
+        config.default_model = ""
+    }
+    config
+}
+
+
+pub fn upsert_mcp_server(move config: AstraConfig, server: McpServerConfig) -> AstraConfig {
+    for i in 0..config.mcp_servers.len() {
+        if config.mcp_servers[i].id == server.id {
+            config.mcp_servers[i] = server.clone()
+            return config
+        }
+    }
+    config.mcp_servers.push(server.clone())
+    config
+}
+
+pub fn remove_mcp_server(move config: AstraConfig, id: str) -> AstraConfig {
+    let kept: Vec<McpServerConfig> = []
+    for server in config.mcp_servers {
+        if server.id != id {
+            kept.push(server.clone())
+        }
+    }
+    config.mcp_servers = move kept
+    config
+}
+
+test "workspace keys are stable and hex shaped" {
+    assert workspace_key("/tmp/project") == workspace_key("/tmp/project")
+    assert workspace_key("/tmp/project").len() == 16u64
+    assert workspace_key("/tmp/a") != workspace_key("/tmp/b")
+}
+
+test "config and session json roundtrip in memory fs" {
+    provide { std.sys.MemFs } {
+        let root = "/astra-test"
+        let provider = ProviderConfig { id: "openai", kind: "openai", base_url: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY" }
+        let model = ModelConfig { id: "gpt", provider_id: "openai", model: "gpt-test" }
+        let config = AstraConfig { providers: [provider], models: [model], default_model: "gpt" }
+        save_config_at(root, config)?
+        let loaded = load_config_at(root)?
+        assert loaded.default_model == "gpt"
+        assert loaded.providers.len() == 1u64
+
+        let session = Session {
+            id: "s1",
+            workspace: "/repo",
+            title: "test",
+            messages: [ChatMessage.user("hello")],
+        }
+        save_session_at(root, session)?
+        let got = load_session_at(root, "/repo", "s1")?
+        assert got.messages.len() == 1u64
+        assert list_session_ids_at(root, "/repo")? == ["s1"]
+    }
+}
+
+pub fn remove_provider(move config: AstraConfig, id: str) -> AstraConfig {
+    let providers: Vec<ProviderConfig> = []
+    for i in 0..config.providers.len() {
+        if config.providers[i].id != id {
+            providers.push(config.providers[i].clone())
+        }
+    }
+    config.providers = move providers
+    let models: Vec<ModelConfig> = []
+    for i in 0..config.models.len() {
+        if config.models[i].provider_id != id {
+            models.push(config.models[i].clone())
+        } else if config.default_model == config.models[i].id {
+            config.default_model = ""
+        }
+    }
+    config.models = move models
+    config
+}

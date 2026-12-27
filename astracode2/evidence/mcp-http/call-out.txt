@@ -1,0 +1,3 @@
+
+[tool] mcp_call_tool
+hello done

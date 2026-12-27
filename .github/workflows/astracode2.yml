@@ -1,0 +1,202 @@
+name: Astracode 2 Blood
+
+on:
+  push:
+    branches: [rewrite/astracode-2-blood]
+    paths:
+      - astracode2/**
+      - .github/workflows/astracode2.yml
+  pull_request:
+    paths:
+      - astracode2/**
+      - .github/workflows/astracode2.yml
+  workflow_dispatch:
+
+env:
+  BLOOD_VERSION: '0.0.23'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libegl-dev libgles2-mesa-dev unzip
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm19.list
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+          sudo ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install wgpu-native
+        run: |
+          mkdir -p "$HOME/wgpu-native"
+          cd "$HOME/wgpu-native"
+          gh release download v29.0.1.1 --repo gfx-rs/wgpu-native -p wgpu-linux-x86_64-release.zip --clobber
+          unzip -q wgpu-linux-x86_64-release.zip
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -r include/* /usr/local/include/
+          sudo cp lib/libwgpu_native.so /usr/local/lib/
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Configure wgpu clang wrapper
+        run: |
+          cat > "$HOME/wgpu-cc" <<'SH'
+          #!/bin/sh
+          args=""
+          for a in "$@"; do
+            case "$a" in
+              -fno-gnu-inline-asm|-fno-asm-blocks) ;;
+              *) args="$args '$(printf "%s" "$a" | sed "s/'/'\\''/g")'" ;;
+            esac
+          done
+          eval "exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib $args"
+          SH
+          chmod +x "$HOME/wgpu-cc"
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        run: blood pkg fetch
+      - name: Test core
+        working-directory: astracode2
+        run: blood test core
+      - name: Check CLI and TUI
+        working-directory: astracode2
+        run: |
+          blood check cli
+          blood check tuiapp
+      - name: Check native desktop
+        working-directory: astracode2
+        env:
+          BLOOD_CC: ${{ github.workspace }}/wgpu-cc-missing
+        run: |
+          BLOOD_CC="$HOME/wgpu-cc" blood check desktop
+      - name: Build Linux binaries
+        working-directory: astracode2
+        run: |
+          mkdir -p dist/linux-x86_64
+          blood build cli -o dist/linux-x86_64/astracode
+          blood build tuiapp -o dist/linux-x86_64/astracode-tui
+          BLOOD_CC="$HOME/wgpu-cc" blood build desktop -o dist/linux-x86_64/astracode-desktop
+      - name: Package Linux binaries
+        working-directory: astracode2
+        run: |
+          cd dist/linux-x86_64
+          sha256sum astracode astracode-tui astracode-desktop > SHA256SUMS.txt
+          tar -czf ../astracode-linux-x86_64.tar.gz astracode astracode-tui astracode-desktop SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracode-linux-x86_64
+          path: astracode2/dist/astracode-linux-x86_64.tar.gz
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        run: blood pkg fetch
+      - name: Test core
+        working-directory: astracode2
+        run: blood test core
+      - name: Build macOS CLI and TUI
+        working-directory: astracode2
+        run: |
+          mkdir -p dist/macos-arm64
+          blood check cli
+          blood check tuiapp
+          blood build cli -o dist/macos-arm64/astracode
+          blood build tuiapp -o dist/macos-arm64/astracode-tui
+      - name: Package macOS binaries
+        working-directory: astracode2
+        run: |
+          cd dist/macos-arm64
+          shasum -a 256 astracode astracode-tui > SHA256SUMS.txt
+          tar -czf ../astracode-macos-arm64.tar.gz astracode astracode-tui SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracode-macos-arm64
+          path: astracode2/dist/astracode-macos-arm64.tar.gz
+
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\blood" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"
+          Expand-Archive "$env:RUNNER_TEMP\blood.zip" "$env:RUNNER_TEMP\blood"
+          Add-Content "$env:GITHUB_PATH" "$env:RUNNER_TEMP\blood\bin"
+      - name: Fetch pinned Blood packages
+        working-directory: astracode2
+        shell: pwsh
+        run: blood pkg fetch
+      - name: Test core
+        working-directory: astracode2
+        shell: pwsh
+        run: blood test core
+      - name: Build Windows CLI, TUI and desktop
+        working-directory: astracode2
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\windows-x86_64 | Out-Null
+          blood check cli
+          blood check tuiapp
+          blood check desktop
+          blood build cli -o dist\windows-x86_64\astracode.exe
+          blood build tuiapp -o dist\windows-x86_64\astracode-tui.exe
+          blood build desktop -o dist\windows-x86_64\astracode-desktop.exe
+      - name: Package Windows binaries
+        working-directory: astracode2
+        shell: pwsh
+        run: |
+          Push-Location dist\windows-x86_64
+          Get-FileHash astracode.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  astracode.exe" } | Set-Content SHA256SUMS.txt
+          Get-FileHash astracode-tui.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  astracode-tui.exe" } | Add-Content SHA256SUMS.txt
+          Get-FileHash astracode-desktop.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  astracode-desktop.exe" } | Add-Content SHA256SUMS.txt
+          Compress-Archive astracode.exe,astracode-tui.exe,astracode-desktop.exe,SHA256SUMS.txt ..\astracode-windows-x86_64.zip -Force
+          Pop-Location
+      - name: Build Windows MSI installer
+        working-directory: astracode2
+        shell: pwsh
+        run: |
+          $wixRoot = Join-Path $env:RUNNER_TEMP "wix3"
+          $zip = Join-Path $env:RUNNER_TEMP "wix3.zip"
+          New-Item -ItemType Directory -Force $wixRoot | Out-Null
+          curl.exe --fail --location --retry 3 -o $zip "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+          Expand-Archive $zip $wixRoot -Force
+          $bin = Join-Path $wixRoot "bin"
+          if (-not (Test-Path (Join-Path $bin "candle.exe"))) {
+            $found = Get-ChildItem -Path $wixRoot -Recurse -Filter "candle.exe" | Select-Object -First 1
+            if (-not $found) { throw "candle.exe not found in the WiX archive" }
+            $bin = $found.DirectoryName
+          }
+          if (-not (Test-Path (Join-Path $bin "light.exe"))) { throw "light.exe not found alongside candle.exe" }
+          $version = "0.1.0"
+          $bindir = Join-Path (Get-Location) "dist\windows-x86_64"
+          $obj = Join-Path $bindir "astracode.wixobj"
+          $msi = Join-Path (Get-Location) "dist\astracode-$version-windows-x86_64.msi"
+          & (Join-Path $bin "candle.exe") -nologo -arch x64 -ext WixUIExtension "-dVersion=$version" "-dBinDir=$bindir" packaging\windows\astracode.wxs -out $obj
+          if ($LASTEXITCODE -ne 0) { throw "candle.exe failed with exit code $LASTEXITCODE" }
+          & (Join-Path $bin "light.exe") -nologo -ext WixUIExtension -out $msi $obj
+          if ($LASTEXITCODE -ne 0) { throw "light.exe failed with exit code $LASTEXITCODE" }
+          Get-FileHash $msi -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $msi -Leaf)" } | Set-Content "$msi.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracode-windows-x86_64
+          path: |
+            astracode2/dist/astracode-windows-x86_64.zip
+            astracode2/dist/astracode-*-windows-x86_64.msi
+            astracode2/dist/astracode-*-windows-x86_64.msi.sha256

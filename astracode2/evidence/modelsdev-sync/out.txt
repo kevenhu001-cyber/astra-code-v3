@@ -1,0 +1,2 @@
+models.dev sync: provider=openai imported=26 existing=0 unsupported=15
+cache: /tmp/astra-catalog-test/modelsdev-api.json

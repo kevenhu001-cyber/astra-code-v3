@@ -1,0 +1,5 @@
+
+[tool] write_file
+
+[tool-error] write_file
+hello done

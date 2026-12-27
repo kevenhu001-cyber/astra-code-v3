@@ -1,0 +1,112 @@
+namespace core
+
+pub fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn ju64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn ji64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn jf64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn jbool(value: bool) -> std.json.Value {
+    std.json.Value.Bool { value }
+}
+
+pub fn jnull() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn jlist(move items: buf<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items }
+}
+
+pub fn jobject() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn jdone(move o: std.json.ObjectBuilder) -> std.json.Value {
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn jput_str(mut o: std.json.ObjectBuilder, key: str, value: str) {
+    o.push(key, jstr(value))
+}
+
+pub fn jput_u64(mut o: std.json.ObjectBuilder, key: str, value: u64) {
+    o.push(key, ju64(value))
+}
+
+pub fn jput_bool(mut o: std.json.ObjectBuilder, key: str, value: bool) {
+    o.push(key, jbool(value))
+}
+
+pub fn jput_value(mut o: std.json.ObjectBuilder, key: str, value: std.json.Value) {
+    o.push(key, value)
+}
+
+pub fn jget(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn jget_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn jget_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn jget_value(v: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+pub fn jencode(move v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+test "json object and list construction" {
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, jstr("one"))
+    std.buf.push(mut items, ju64(2))
+    let o = jobject()
+    jput_str(mut o, "name", "astra")
+    jput_value(mut o, "items", jlist(move items))
+    let v = jdone(move o)
+    assert jget(v, "name") == .Some("astra")
+    let encoded = jencode(move v)
+    assert encoded.contains("\"items\":[\"one\",2]")
+}
+
+test "json quoting escapes controls" {
+    assert json_quote("a\"b\n") == "\"a\\\"b\\n\""
+}
+
+pub fn json_field_or_empty(text: str, key: str) -> str {
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return "",
+    }
+    value_str_at(parsed, key) ?? ""
+}

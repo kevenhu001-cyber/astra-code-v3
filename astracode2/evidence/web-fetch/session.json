@@ -1,0 +1,51 @@
+{
+  "id": "00000f844ad71a8b",
+  "workspace": "/tmp/astra-web-test",
+  "title": "web fetch test",
+  "model": "mock-model",
+  "created_at": "17060865710731",
+  "updated_at": "17060865710731",
+  "messages": [
+    {
+      "role": "user",
+      "content": "web fetch test",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": [
+        {
+          "id": "call1",
+          "name": "web_fetch",
+          "arguments_json": "{\"url\":\"http://127.0.0.1:18235/\",\"max_chars\":1000}"
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "{\"status\":200,\"url\":\"http://127.0.0.1:18235/\",\"content_type\":\"text/plain; charset=utf-8\",\"text\":\"hello web fetch integration\",\"truncated\":false}",
+      "name": "web_fetch",
+      "tool_call_id": "call1",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "hello done",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    }
+  ],
+  "total_usage": {
+    "input_tokens": 30,
+    "output_tokens": 9,
+    "reasoning_tokens": 0,
+    "cached_input_tokens": 0,
+    "cost_usd": 0.0
+  }
+}

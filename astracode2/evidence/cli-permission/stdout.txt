@@ -1,0 +1,6 @@
+
+[permission] write_file in /tmp/tmp.10HxKnPQKw
+arguments: {"path":"hello.txt","content":"hello from integration"}
+Allow once? [y]es / [s]ession / [n]o: 
+[tool] write_file
+hello done

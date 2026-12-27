@@ -1,0 +1,187 @@
+namespace core
+
+pub struct HookCommand {
+    pub event: str,
+    pub matcher: str = "",
+    pub command: str,
+    pub timeout_seconds: u64 = 5,
+    pub source: str = "",
+}
+
+pub struct HookDecision {
+    pub allowed: bool = true,
+    pub reason: str = "",
+    pub context: str = "",
+}
+
+fn hook_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn hook_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? fallback } else { fallback }
+}
+
+fn hook_matcher_matches(matcher: str, tool: str) -> bool {
+    if matcher.is_empty() || matcher == "*" { return true }
+    if matcher == tool { return true }
+    let start = 0u64
+    for i in 0..matcher.len() {
+        if matcher.byte(i) == '|' {
+            if matcher[start..i] == tool { return true }
+            start = i + 1u64
+        }
+    }
+    start < matcher.len() && matcher[start..matcher.len()] == tool
+}
+
+fn parse_hook_file(text: str, source: str, mut out: Vec<HookCommand>) {
+    let root = std.json.Value.parse(text) catch { _ => return }
+    if root.get_view("hooks") is .Some(events) {
+        for i in 0..object_len(events) {
+            let event = object_key_at(events, i)
+            if event != "PreToolUse" && event != "PostToolUse" { continue }
+            if object_value_at(events, i) is .Some(groups) {
+                for gi in 0..groups.len() {
+                    if groups.at_view(gi) is .Some(group) {
+                        let matcher = hook_str(group, "matcher")
+                        if group.get_view("hooks") is .Some(handlers) {
+                            for hi in 0..handlers.len() {
+                                if handlers.at_view(hi) is .Some(handler) {
+                                    if hook_str(handler, "type") == "command" {
+                                        let command = hook_str(handler, "command")
+                                        if !command.is_empty() {
+                                            out.push(HookCommand { event: event.clone(), matcher: matcher.clone(), command, timeout_seconds: hook_u64(handler, "timeout", 5u64), source: source.clone() })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Discovers global command hooks from `$ASTRACODE_HOME/hooks/*.json`. Project
+/// hooks are intentionally not auto-trusted yet; folder trust is a separate
+/// security feature still pending in the rewrite.
+pub fn discover_hooks(config_root: str) -> Vec<HookCommand> needs { std.sys.Fs } {
+    let out: Vec<HookCommand> = []
+    let dir = std.path.join(config_root, "hooks")
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            let path = std.path.join(dir, entry.name)
+            let text = std.sys.Fs.read_text(path) catch { _ => "" }
+            if !text.is_empty() {
+                parse_hook_file(text, path, mut out)
+            }
+        }
+    }
+    out
+}
+
+fn hook_payload(event: str, call: ToolCall, workspace: str) -> str {
+    let o = jobject()
+    jput_str(mut o, "hook_event_name", event)
+    jput_str(mut o, "hookEventName", event)
+    jput_str(mut o, "workspaceRoot", workspace)
+    jput_str(mut o, "cwd", workspace)
+    jput_str(mut o, "toolName", call.name)
+    let input = std.json.Value.parse(call.arguments_json) catch { _ => jdone(jobject()) }
+    jput_value(mut o, "toolInput", input)
+    jencode(jdone(move o))
+}
+
+fn hook_exit_code(out: std.sys.Output) -> i64 {
+    match out.status {
+        .Code(code) => code.to_i64(),
+        .Signal { number } => -(number.to_i64()),
+        .Unknown => -1i64,
+    }
+}
+
+fn parse_hook_decision(stdout: str, move decision: HookDecision) -> HookDecision {
+    let value = std.json.Value.parse(stdout) catch { _ => return decision }
+    if value.get_view("decision") is .Some(x) {
+        if (x.as_str() ?? "") == "block" {
+            decision.allowed = false
+            decision.reason = hook_str(value, "reason")
+        }
+    }
+    if value.get_view("additionalContext") is .Some(x) {
+        decision.context = x.as_str() ?? ""
+    }
+    decision
+}
+
+fn run_one_hook(hook: HookCommand, event: str, call: ToolCall, workspace: str, config_root: str) -> HookDecision needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let decision = HookDecision {}
+    let dir = std.path.join(config_root, "tmp")
+    std.sys.Fs.make_dir_all(dir) catch { _ => return decision }
+    let payload_path = std.path.join(dir, "hook-${hex64(std.sys.Clock.now())}-${hex64(fnv1a64(call.arguments_json))}.json")
+    std.sys.write_text(payload_path, hook_payload(event, call, workspace)) catch { _ => return decision }
+    let cmd = if std.os.target_os() == 2u8 {
+        std.sys.Command.win_shell("cmd.exe", "type \"${payload_path}\" | ${hook.command}")
+    } else {
+        let c = std.sys.command("/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, "cat \"$1\" | eval \"$2\"")
+        std.sys.arg(mut c, "astra-hook")
+        std.sys.arg(mut c, payload_path.clone())
+        std.sys.arg(mut c, hook.command.clone())
+        c
+    }
+    cmd.cwd = workspace.clone()
+    cmd.timeout_ns = hook.timeout_seconds * 1000000000u64
+    let ran = std.sys.Process.run_status(cmd) catch { _ => {
+        std.sys.Fs.remove(payload_path) catch { _ => () }
+        return decision
+    } }
+    std.sys.Fs.remove(payload_path) catch { _ => () }
+    let code = hook_exit_code(ran)
+    if event == "PreToolUse" && code == 2i64 {
+        decision.allowed = false
+        decision.reason = ran.stderr.clone()
+    }
+    parse_hook_decision(ran.stdout, move decision)
+}
+
+pub fn run_hooks(event: str, call: ToolCall, workspace: str, config_root: str) -> HookDecision needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let combined = HookDecision {}
+    for hook in discover_hooks(config_root) {
+        if hook.event == event && hook_matcher_matches(hook.matcher, call.name) {
+            let decision = run_one_hook(hook, event, call, workspace, config_root)
+            if !decision.context.is_empty() {
+                if !combined.context.is_empty() { combined.context.push("\n") }
+                combined.context.push(decision.context)
+            }
+            if !decision.allowed {
+                combined.allowed = false
+                combined.reason = if decision.reason.is_empty() { "blocked by hook".clone() } else { decision.reason.clone() }
+                return combined
+            }
+        }
+    }
+    combined
+}
+
+test "hook matcher supports exact wildcard and alternatives" {
+    assert hook_matcher_matches("", "shell")
+    assert hook_matcher_matches("*", "shell")
+    assert hook_matcher_matches("write_file|replace_in_file", "write_file")
+    assert !hook_matcher_matches("write_file|replace_in_file", "shell")
+}
+
+test "hook json discovery parses command handlers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/hooks")?
+        std.sys.write_text("/home/hooks/guard.json", "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo guard\",\"timeout\":3}]}]}}")?
+        let hooks = discover_hooks("/home")
+        assert hooks.len() == 1u64
+        assert hooks[0].command == "echo guard"
+        assert hooks[0].timeout_seconds == 3u64
+    }
+}

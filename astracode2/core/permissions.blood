@@ -1,0 +1,183 @@
+namespace core
+
+pub struct PermissionPolicy {
+    pub mode: str = "default",
+    pub allow: Vec<str> = [],
+    pub deny: Vec<str> = [],
+}
+
+pub fn is_read_only_tool(name: str) -> bool {
+    name == "read_file" || name == "list_dir" || name == "search_files"
+}
+
+pub fn PermissionPolicy.decision(policy: PermissionPolicy, call: ToolCall) -> PermissionDecision {
+    for item in policy.deny {
+        if item == call.name || item == "*" {
+            return PermissionDecision.Deny { reason: "denied by policy".clone() }
+        }
+    }
+    for item in policy.allow {
+        if item == call.name || item == "*" {
+            return PermissionDecision.AllowForSession
+        }
+    }
+    if policy.mode == "always-approve" || policy.mode == "yolo" || policy.mode == "dangerously-skip-permissions" {
+        return PermissionDecision.Allow
+    }
+    if is_read_only_tool(call.name) {
+        return PermissionDecision.Allow
+    }
+    if policy.mode == "plan" || policy.mode == "readonly" {
+        return PermissionDecision.Deny { reason: "read-only mode".clone() }
+    }
+    if policy.mode == "auto" {
+        if call.name == "write_file" || call.name == "replace_in_file" || call.name == "git" {
+            return PermissionDecision.Allow
+        }
+    }
+    PermissionDecision.Ask
+}
+
+pub layer PolicyPermissions(policy: PermissionPolicy): PermissionBroker {
+    fn authorize(call: ToolCall, _workspace: str) -> PermissionDecision {
+        policy.decision(call)
+    }
+}
+
+pub fn resolve_api_key(provider: ProviderConfig) -> str needs { std.sys.Env } fails { ProviderError } {
+    if !provider.api_key.is_empty() {
+        return provider.api_key.clone()
+    }
+    if !provider.api_key_env.is_empty() {
+        if std.sys.Env.var(provider.api_key_env) is .Some(value) {
+            if !value.is_empty() { return value }
+        }
+        fail provider_error("environment variable ${provider.api_key_env} is not set or is empty")
+    }
+    ""
+}
+
+pub fn default_base_url(kind: str) -> str {
+    if kind == "openai" || kind == "openai-compatible" {
+        "https://api.openai.com/v1"
+    } else if kind == "anthropic" {
+        "https://api.anthropic.com"
+    } else if kind == "gemini" {
+        "https://generativelanguage.googleapis.com/v1beta"
+    } else {
+        ""
+    }
+}
+
+pub fn provider_base_url(provider: ProviderConfig) -> str {
+    if provider.base_url.is_empty() { default_base_url(provider.kind) } else { provider.base_url.clone() }
+}
+
+test "permission policy modes" {
+    let read_call = ToolCall { id: "1", name: "read_file", arguments_json: "{}" }
+    let shell_call = ToolCall { id: "2", name: "shell", arguments_json: "{}" }
+    assert PermissionPolicy {}.decision(read_call) == PermissionDecision.Allow
+    assert PermissionPolicy {}.decision(shell_call) == PermissionDecision.Ask
+    assert PermissionPolicy { mode: "always-approve" }.decision(shell_call) == PermissionDecision.Allow
+    assert PermissionPolicy { mode: "readonly" }.decision(shell_call) is PermissionDecision.Deny { .. }
+    assert PermissionPolicy { mode: "always-approve", deny: ["shell"] }.decision(shell_call) is PermissionDecision.Deny { .. }
+}
+
+pub fn configured_or_env_model(config: AstraConfig) -> (ProviderConfig, ModelConfig) needs { std.sys.Env } fails { ProviderError } {
+    if !config.default_model.is_empty() {
+        for m in config.models {
+            if m.id == config.default_model && m.enabled {
+                for p in config.providers {
+                    if p.id == m.provider_id && p.enabled {
+                        return (p.clone(), m.clone())
+                    }
+                }
+            }
+        }
+        fail provider_error("default model is not enabled or its provider is missing: ${config.default_model}")
+    }
+    if std.sys.Env.var("OPENAI_API_KEY") is .Some(_) {
+        let p = ProviderConfig { id: "openai", kind: "openai", base_url: default_base_url("openai"), api_key_env: "OPENAI_API_KEY" }
+        let model_id = std.sys.Env.var("OPENAI_MODEL") ?? "gpt-4o-mini"
+        let m = ModelConfig { id: model_id.clone(), provider_id: "openai", model: model_id.clone() }
+        return (p, m)
+    }
+    fail provider_error("no model configured; run `astracode configure` or set OPENAI_API_KEY")
+}
+
+pub struct PermissionRequest {
+    pub call: ToolCall,
+    pub workspace: str = "",
+}
+
+/// Owned permission-channel ends moved into a UI permission broker layer.
+pub linear struct PermissionChannelEnds {
+    priv request_sink: std.sync.Sink<PermissionRequest>,
+    priv responses: std.sync.Channel<PermissionDecision>,
+    priv session_allowed: Vec<str> = [],
+}
+
+pub fn PermissionChannelEnds.new(
+    move request_sink: std.sync.Sink<PermissionRequest>,
+    move responses: std.sync.Channel<PermissionDecision>,
+) -> PermissionChannelEnds {
+    PermissionChannelEnds { request_sink: move request_sink, responses: move responses, session_allowed: [] }
+}
+
+fn drop_permission_channel_ends(move ends: PermissionChannelEnds) {
+    let PermissionChannelEnds { request_sink, responses } = move ends
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.close(responses)
+    let _ = std.sync.Channel.into_vec(move responses)
+}
+
+fn release_permission_shared_ends(move ends: std.sync.Shared<std.sync.Mutex<PermissionChannelEnds>>) {
+    std.sync.Shared.release_mutex_with<PermissionChannelEnds>(move ends, |move inner: PermissionChannelEnds| {
+        drop_permission_channel_ends(move inner)
+    })
+}
+
+/// Channel-backed permission broker for interactive desktop/TUI frontends. The
+/// agent worker blocks here while the UI thread renders the request and sends
+/// back a decision. Because the shared engine currently executes tool calls in
+/// sequence, one response channel is sufficient.
+pub layer ChannelPermissions(
+    policy: PermissionPolicy,
+    move ends: std.sync.Shared<std.sync.Mutex<PermissionChannelEnds>>,
+): PermissionBroker {
+    defer release_permission_shared_ends(move ends)
+
+    fn authorize(call: ToolCall, workspace: str) -> PermissionDecision {
+        let base = policy.decision(call)
+        if base != PermissionDecision.Ask { return base }
+        std.sync.Shared.with_mutex<PermissionChannelEnds, PermissionDecision>(ends, |mut inner: PermissionChannelEnds| -> PermissionDecision {
+            for approved in inner.session_allowed {
+                if approved == call.name { return PermissionDecision.Allow }
+            }
+            let sent = inner.request_sink.send(PermissionRequest { call: call.clone(), workspace: workspace.clone() })
+            if sent is .Err(_) { return PermissionDecision.Deny { reason: "permission UI is unavailable".clone() } }
+            let decision = inner.responses.recv() catch {
+                std.sync.ChannelClosed { .. } => PermissionDecision.Deny { reason: "permission UI closed".clone() },
+            }
+            match decision {
+                PermissionDecision.AllowForSession => {
+                    inner.session_allowed.push(call.name.clone())
+                    PermissionDecision.AllowForSession
+                },
+                other => other,
+            }
+        })
+    }
+}
+
+test "channel permissions roundtrip" {
+    let requests = std.sync.Channel.unbounded<PermissionRequest>()
+    let responses = std.sync.Channel.unbounded<PermissionDecision>()
+    let decision = provide { ChannelPermissions(PermissionPolicy { mode: "readonly" }, std.sync.Shared.new_mutex<PermissionChannelEnds>(PermissionChannelEnds.new(requests.sink(), move responses))) } {
+        std.sync.Sink.release(move requests.sink())
+        PermissionBroker.authorize(ToolCall { id: "c1", name: "write_file", arguments_json: "{}" }, "/repo")
+    }
+    assert decision == PermissionDecision.Deny { reason: "read-only mode".clone() }
+    std.sync.Channel.close(requests)
+    let _ = std.sync.Channel.into_vec(move requests)
+}

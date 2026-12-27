@@ -1,0 +1,1 @@
+{"hooks": {"PreToolUse": [{"matcher": "write_file", "hooks": [{"type": "command", "command": "echo '{\"decision\":\"block\",\"reason\":\"writes disabled by test hook\"}'", "timeout": 3}]}]}}

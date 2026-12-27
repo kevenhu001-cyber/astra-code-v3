@@ -1,0 +1,140 @@
+namespace core
+
+pub struct SkillDef {
+    pub name: str,
+    pub description: str = "",
+    pub path: str = "",
+    pub scope: str = "",
+}
+
+fn skill_name_exists(skills: Vec<SkillDef>, name: str) -> bool {
+    for s in skills {
+        if s.name == name { return true }
+    }
+    false
+}
+
+fn strip_markdown_extension(name: str) -> str {
+    if name.ends_with(".md") && name.len() >= 3u64 {
+        name[0u64..name.len() - 3u64].clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub fn parse_skill_markdown(text: str, fallback_name: str) -> SkillDef {
+    let name = fallback_name.clone()
+    let description = ""
+    let lines = std.text.split(text, "\n")
+    let in_frontmatter = lines.len() > 0u64 && lines[0].trim() == "---"
+    let body_start = 0u64
+    if in_frontmatter {
+        for i in 1..lines.len() {
+            let line = lines[i].trim()
+            if line == "---" {
+                body_start = i + 1u64
+                break
+            }
+            if line.starts_with("name:") {
+                let value = line[5u64..line.len()].trim()
+                if !value.is_empty() { name = value }
+            } else if line.starts_with("description:") {
+                description = line[12u64..line.len()].trim()
+            }
+        }
+    }
+    if description.is_empty() {
+        for i in body_start..lines.len() {
+            let line = lines[i].trim()
+            if !line.is_empty() && !line.starts_with("#") && !line.starts_with("---") {
+                description = line.clone()
+                break
+            }
+        }
+    }
+    SkillDef { name, description }
+}
+
+fn scan_skill_file(mut out: Vec<SkillDef>, path: str, fallback_name: str, scope: str) needs { std.sys.Fs } {
+    if read_text_optional(path) is .Some(text) {
+        let skill = parse_skill_markdown(text, fallback_name)
+        if !skill_name_exists(out, skill.name) {
+            out.push(SkillDef { name: skill.name.clone(), description: skill.description.clone(), path: path.clone(), scope: scope.clone() })
+        }
+    }
+}
+
+fn scan_skills_root(mut out: Vec<SkillDef>, root: str, scope: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { _ => return }
+    for e in entries {
+        let child = std.path.join(root, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            scan_skill_file(mut out, std.path.join(child, "SKILL.md"), e.name, scope)
+        } else if e.kind == std.sys.FileKind.File && e.name.ends_with(".md") {
+            scan_skill_file(mut out, child, strip_markdown_extension(e.name), scope)
+        }
+    }
+}
+
+/// Discovers project and user skills. Deeper project scopes win over ancestor
+/// scopes, and every project scope wins over user-scope skills with the same
+/// name. Skill content stays on disk until `use_skill` reads it.
+pub fn discover_skills(workspace: str, config_root: str) -> Vec<SkillDef> needs { std.sys.Fs } {
+    let out: Vec<SkillDef> = []
+    let chain = workspace_chain(workspace)
+    let mut_i = chain.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let dir = chain[mut_i]
+        scan_skills_root(mut out, std.path.join(dir, ".astra/skills"), "project")
+        scan_skills_root(mut out, std.path.join(dir, ".agents/skills"), "project")
+        scan_skills_root(mut out, std.path.join(dir, ".astra/commands"), "project")
+        scan_skills_root(mut out, std.path.join(dir, ".claude/skills"), "project-claude")
+        scan_skills_root(mut out, std.path.join(dir, ".cursor/skills"), "project-cursor")
+    }
+    scan_skills_root(mut out, std.path.join(config_root, "skills"), "user")
+    scan_skills_root(mut out, std.path.join(config_root, "commands"), "user")
+    out
+}
+
+pub fn load_skill(workspace: str, config_root: str, name: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let skills = discover_skills(workspace, config_root)
+    for skill in skills {
+        if skill.name == name {
+            let text = std.sys.Fs.read_text(skill.path) catch {
+                _ => fail tool_error("could not read skill: $name", "use_skill"),
+            }
+            return text
+        }
+    }
+    fail tool_error("unknown skill: $name", "use_skill")
+}
+
+pub fn skills_json(workspace: str, config_root: str) -> str needs { std.sys.Fs } {
+    let skills = discover_skills(workspace, config_root)
+    let items = std.buf.new<std.json.Value>()
+    for skill in skills {
+        let o = jobject()
+        jput_str(mut o, "name", skill.name)
+        jput_str(mut o, "description", skill.description)
+        jput_str(mut o, "scope", skill.scope)
+        jput_str(mut o, "path", skill.path)
+        std.buf.push(mut items, jdone(move o))
+    }
+    jencode(jlist(move items))
+}
+
+test "skills are discovered with project precedence and loaded by name" {
+    provide { std.sys.MemFs } {
+        let ws = "/repo/sub"
+        let home = "/homeastra"
+        std.sys.Fs.make_dir_all("/repo/.astra/skills/commit")?
+        std.sys.Fs.make_dir_all("$home/skills/commit")?
+        std.sys.write_text("/repo/.astra/skills/commit/SKILL.md", "---\nname: commit\ndescription: project commit skill\n---\nUse project commit steps.")?
+        std.sys.write_text("$home/skills/commit/SKILL.md", "---\nname: commit\ndescription: user commit skill\n---\nUse user commit steps.")?
+        let skills = discover_skills(ws, home)
+        assert skills.len() == 1u64
+        assert skills[0].description == "project commit skill"
+        assert load_skill(ws, home, "commit")?.contains("Use project commit steps.")
+    }
+}

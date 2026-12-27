@@ -1,0 +1,51 @@
+{
+  "id": "00000cadce41503c",
+  "workspace": "/tmp/astra-subagent-test",
+  "title": "subagent test",
+  "model": "mock-model",
+  "created_at": "13940629262396",
+  "updated_at": "13940629262396",
+  "messages": [
+    {
+      "role": "user",
+      "content": "subagent test",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": [
+        {
+          "id": "call1",
+          "name": "spawn_agent",
+          "arguments_json": "{\"prompt\":\"say hello from the child agent\",\"max_turns\":2}"
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "{\"ok\":true,\"final_text\":\"hello done\",\"finish_reason\":\"stop\",\"turns\":2,\"input_tokens\":30,\"output_tokens\":9,\"messages\":4}",
+      "name": "spawn_agent",
+      "tool_call_id": "call1",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "hello done",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    }
+  ],
+  "total_usage": {
+    "input_tokens": 30,
+    "output_tokens": 9,
+    "reasoning_tokens": 0,
+    "cached_input_tokens": 0,
+    "cost_usd": 0.0
+  }
+}

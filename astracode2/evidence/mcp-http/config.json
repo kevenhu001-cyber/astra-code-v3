@@ -1,0 +1,77 @@
+{
+  "providers": [
+    {
+      "id": "mock",
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:18231/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "api_key": "mock-key",
+      "enabled": true
+    },
+    {
+      "id": "anthropic-mock",
+      "kind": "anthropic",
+      "base_url": "http://127.0.0.1:18232",
+      "api_key_env": "",
+      "api_key": "mock-key",
+      "enabled": true
+    },
+    {
+      "id": "gemini-mock",
+      "kind": "gemini",
+      "base_url": "http://127.0.0.1:18233/v1beta",
+      "api_key_env": "",
+      "api_key": "mock-key",
+      "enabled": true
+    }
+  ],
+  "models": [
+    {
+      "id": "mock-model",
+      "provider_id": "mock",
+      "model": "mock-model",
+      "display_name": "Mock GPT",
+      "context_window": 0,
+      "input_cost_per_million": 0.0,
+      "output_cost_per_million": 0.0,
+      "reasoning": false,
+      "enabled": true
+    },
+    {
+      "id": "anthropic-test",
+      "provider_id": "anthropic-mock",
+      "model": "claude-test",
+      "display_name": "Claude Test",
+      "context_window": 0,
+      "input_cost_per_million": 0.0,
+      "output_cost_per_million": 0.0,
+      "reasoning": false,
+      "enabled": true
+    },
+    {
+      "id": "gemini-test",
+      "provider_id": "gemini-mock",
+      "model": "gemini-mock",
+      "display_name": "Gemini Test",
+      "context_window": 0,
+      "input_cost_per_million": 0.0,
+      "output_cost_per_million": 0.0,
+      "reasoning": false,
+      "enabled": true
+    }
+  ],
+  "default_model": "mock-model",
+  "theme": "dark",
+  "permission_mode": "default",
+  "mcp_servers": [
+    {
+      "id": "mock",
+      "kind": "http",
+      "url": "http://127.0.0.1:18234",
+      "command": "",
+      "args": [],
+      "token_env": "",
+      "enabled": true
+    }
+  ]
+}

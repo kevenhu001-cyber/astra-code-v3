@@ -1,0 +1,538 @@
+namespace core
+
+pub struct AgentRunResult {
+    pub messages: Vec<ChatMessage>,
+    pub usage: Usage = Usage {},
+    pub finish_reason: str = "",
+    pub turns: u64 = 0,
+}
+
+fn tool_denied_message(reason: str) -> str {
+    if reason.is_empty() {
+        "permission denied".clone()
+    } else {
+        "permission denied: $reason"
+    }
+}
+
+fn complete_with_retry(
+    request: CompletionRequest,
+    sink: std.sync.Sink<AgentEvent>,
+    attempt: u64,
+    max_attempts: u64,
+) -> CompletionResult needs { ModelProvider } fails { ProviderError } {
+    let outcome: std.Result<CompletionResult, ProviderError> = try {
+        .Ok(ModelProvider.complete(request, sink)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(result) => result,
+        .Err(err) => {
+            if err.retryable && attempt < max_attempts {
+                emit_agent_event(sink, AgentEvent.Retrying { attempt: attempt + 1u64, message: err.message.clone() })
+                return complete_with_retry(request, sink, attempt + 1u64, max_attempts)?
+            }
+            fail err.clone()
+        },
+    }
+}
+
+fn cancellation_requested(cancel_ch: std.sync.Channel<u64>, cancel_key: u64) -> bool {
+    let requested = false
+    loop {
+        let next = cancel_ch.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(key) = next else { break }
+        if key == cancel_key { requested = true }
+    }
+    requested
+}
+
+fn fail_if_cancelled(cancel_ch: std.sync.Channel<u64>, cancel_key: u64, sink: std.sync.Sink<AgentEvent>) fails { AgentError } {
+    if cancellation_requested(cancel_ch, cancel_key) {
+        emit_agent_event(sink, AgentEvent.Error { message: "cancelled by user".clone() })
+        fail AgentError.Cancelled
+    }
+}
+
+fn drain_steered_messages(steer_ch: std.sync.Channel<str>, mut messages: Vec<ChatMessage>, sink: std.sync.Sink<AgentEvent>) -> bool {
+    let changed = false
+    loop {
+        let next = steer_ch.try_recv()
+        if next is .Err(_) { break }
+        let .Ok(text) = next else { break }
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            messages.push(ChatMessage.user(trimmed.clone()))
+            emit_agent_event(sink, AgentEvent.UserSteered { text: trimmed.clone() })
+            changed = true
+        }
+    }
+    changed
+}
+
+
+fn completion_without_events(request: CompletionRequest) -> CompletionResult needs { ModelProvider } fails { ProviderError } {
+    let ch = std.sync.Channel.unbounded<AgentEvent>()
+    let sink = ch.sink()
+    let outcome: std.Result<CompletionResult, ProviderError> = try {
+        .Ok(ModelProvider.complete(request, sink)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close(ch)
+    let _ = std.sync.Channel.into_vec(move ch)
+    outcome?
+}
+
+fn approximate_message_tokens(message: ChatMessage) -> u64 {
+    let chars = message.content.len() + 16u64
+    for call in message.tool_calls {
+        chars += call.name.len() + call.arguments_json.len() + 16u64
+    }
+    (chars / 4u64) + 4u64
+}
+
+pub fn approximate_tokens(messages: Vec<ChatMessage>) -> u64 {
+    let total = 0u64
+    for message in messages {
+        total += approximate_message_tokens(message)
+    }
+    total
+}
+
+fn first_user_text(messages: Vec<ChatMessage>) -> str {
+    for message in messages {
+        if message.role == "user" { return message.content.clone() }
+    }
+    "Continue the coding task.".clone()
+}
+
+fn transcript_excerpt(messages: Vec<ChatMessage>, max_chars: u64) -> str {
+    let text = ""
+    for message in messages {
+        if text.len() >= max_chars { break }
+        text.push("\n[")
+        text.push(message.role)
+        text.push("]\n")
+        let remaining = max_chars - text.len()
+        if message.content.len() > remaining {
+            text.push(message.content[0u64..remaining])
+        } else {
+            text.push(message.content)
+        }
+    }
+    text
+}
+
+/// Compacts the conversation when the approximate context crosses the
+/// configured threshold. Compaction failure is deliberately non-fatal: the
+/// agent continues with the uncompacted history rather than losing user work.
+fn compact_if_needed(mut messages: Vec<ChatMessage>, model: str, options: AgentRunOptions, sink: std.sync.Sink<AgentEvent>) needs { ModelProvider } {
+    if options.context_token_limit == 0u64 { return }
+    let before = approximate_tokens(messages)
+    if before <= options.context_token_limit { return }
+    let transcript = transcript_excerpt(messages, 24000u64)
+    let request = CompletionRequest {
+        model: model.clone(),
+        system_prompt: "You compact coding-agent conversation history. Preserve the user's objective, decisions, file paths, tool results, errors, constraints, and next steps. Return only the compacted state summary.".clone(),
+        messages: [ChatMessage.user(transcript)],
+        tools: [],
+        max_output_tokens: options.compaction_target_tokens,
+        temperature: Option.None,
+        reasoning_effort: "".clone(),
+        stream: false,
+    }
+    let outcome: std.Result<CompletionResult, ProviderError> = try {
+        .Ok(completion_without_events(request)?)
+    } catch {
+        err => .Err(err),
+    }
+    if outcome is .Err(_) { return }
+    let .Ok(result) = outcome else { return }
+    let summary = result.message.content.trim()
+    if summary.is_empty() { return }
+    let original = first_user_text(messages)
+    let compacted: Vec<ChatMessage> = []
+    compacted.push(ChatMessage.user(original))
+    compacted.push(ChatMessage.assistant("Compacted conversation state:\n$summary", []))
+    messages = move compacted
+    let after = approximate_tokens(messages)
+    emit_agent_event(sink, AgentEvent.ContextCompacted { before_tokens: before, after_tokens: after })
+}
+
+/// Runs the shared autonomous agent loop. The concrete model, host tools and
+/// permission UX are supplied as effects by desktop, CLI, TUI or tests.
+pub fn run_agent_with_control(
+    workspace: str,
+    model: str,
+    move messages: Vec<ChatMessage>,
+    options: AgentRunOptions,
+    cancel_ch: std.sync.Channel<u64>,
+    cancel_key: u64,
+    steer_ch: std.sync.Channel<str>,
+    sink: std.sync.Sink<AgentEvent>,
+) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
+    let total_usage = Usage {}
+    let final_finish = ""
+    let turn: u64 = 0u64
+    loop {
+        fail_if_cancelled(cancel_ch, cancel_key, sink)?
+        drain_steered_messages(steer_ch, mut messages, sink)
+        compact_if_needed(mut messages, model, options, sink)
+        if turn >= options.max_turns.to_u64() {
+            emit_agent_event(sink, AgentEvent.Error { message: "maximum agent turns reached".clone() })
+            fail AgentError.Invalid { message: "maximum agent turns reached".clone() }
+        }
+        turn += 1u64
+        emit_agent_event(sink, AgentEvent.TurnStarted { turn })
+        let request = CompletionRequest {
+            model: model.clone(),
+            system_prompt: options.system_prompt.clone(),
+            messages: messages.clone(),
+            tools: options.tools.clone(),
+            max_output_tokens: options.max_output_tokens,
+            temperature: options.temperature,
+            reasoning_effort: options.reasoning_effort.clone(),
+            stream: true,
+        }
+        let result = complete_with_retry(request, sink, 1u64, options.provider_retries + 1u64) catch {
+            err => {
+                emit_agent_event(sink, AgentEvent.Error { message: err.message.clone() })
+                fail AgentError.Provider { error: err.clone() }
+            },
+        }
+        let turn_usage = result.usage
+        turn_usage.cost_usd =
+            (turn_usage.input_tokens.to_f64() * options.input_cost_per_million +
+             turn_usage.output_tokens.to_f64() * options.output_cost_per_million) / 1000000.0
+        total_usage = Usage.add(total_usage, turn_usage)
+        emit_agent_event(sink, AgentEvent.UsageUpdated { usage: total_usage.clone() })
+        final_finish = result.finish_reason.clone()
+        let assistant = result.message.clone()
+        messages.push(assistant.clone())
+        emit_agent_event(sink, AgentEvent.TurnFinished { turn })
+        if assistant.tool_calls.len() == 0u64 {
+            emit_agent_event(sink, AgentEvent.Done)
+            return AgentRunResult { messages: move messages, usage: total_usage.clone(), finish_reason: final_finish.clone(), turns: turn }
+        }
+
+        for call in assistant.tool_calls {
+            fail_if_cancelled(cancel_ch, cancel_key, sink)?
+            emit_agent_event(sink, AgentEvent.ToolCallStarted { call: call.clone() })
+            emit_agent_event(sink, AgentEvent.PermissionRequested { call: call.clone() })
+            let decision = PermissionBroker.authorize(call.clone(), workspace)
+            let allowed = match decision {
+                PermissionDecision.Allow => true,
+                PermissionDecision.AllowForSession => true,
+                PermissionDecision.Ask => false,
+                PermissionDecision.Deny { .. } => false,
+            }
+            if !allowed {
+                let reason = match decision {
+                    PermissionDecision.Deny { reason } => reason.clone(),
+                    _ => "approval required".clone(),
+                }
+                let output = tool_denied_message(reason)
+                emit_agent_event(sink, AgentEvent.ToolCallFinished { call: call.clone(), output: output.clone(), is_error: true })
+                messages.push(ChatMessage.tool(call.id, call.name, output))
+                continue
+            }
+            let output = ToolExecutor.execute(call.clone(), workspace) catch {
+                err => {
+                    let rendered = "tool error: ${err.message}"
+                    emit_agent_event(sink, AgentEvent.ToolCallFinished { call: call.clone(), output: rendered.clone(), is_error: true })
+                    messages.push(ChatMessage.tool(call.id, call.name, rendered))
+                    continue
+                },
+            }
+            emit_agent_event(sink, AgentEvent.ToolCallFinished { call: call.clone(), output: output.clone(), is_error: false })
+            messages.push(ChatMessage.tool(call.id, call.name, output))
+        }
+    }
+}
+
+pub fn run_agent_with_cancel(
+    workspace: str,
+    model: str,
+    move messages: Vec<ChatMessage>,
+    options: AgentRunOptions,
+    cancel_ch: std.sync.Channel<u64>,
+    cancel_key: u64,
+    sink: std.sync.Sink<AgentEvent>,
+) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
+    let steer_ch = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move steer_ch)
+    run_agent_with_control(workspace, model, move messages, options, cancel_ch, cancel_key, steer_ch, sink)?
+}
+
+pub fn run_agent(
+    workspace: str,
+    model: str,
+    move messages: Vec<ChatMessage>,
+    options: AgentRunOptions,
+    sink: std.sync.Sink<AgentEvent>,
+) -> AgentRunResult needs { ModelProvider, ToolExecutor, PermissionBroker } fails { AgentError } {
+    let cancel_ch = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move cancel_ch)
+    run_agent_with_cancel(workspace, model, move messages, options, cancel_ch, 0u64, sink)?
+}
+
+/// Test provider that asks for one tool on the first turn and finishes after
+/// receiving that tool result.
+pub layer ScriptedTestProvider: ModelProvider {
+    fn complete(request: CompletionRequest, sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let saw_tool = false
+        for m in request.messages {
+            if m.role == "tool" { saw_tool = true }
+        }
+        if saw_tool {
+            emit_agent_event(sink, AgentEvent.TextDelta { text: "done".clone() })
+            CompletionResult {
+                message: ChatMessage.assistant("done", []),
+                usage: Usage { input_tokens: 3, output_tokens: 1 },
+                finish_reason: "stop",
+            }
+        } else {
+            emit_agent_event(sink, AgentEvent.TextDelta { text: "working".clone() })
+            CompletionResult {
+                message: ChatMessage.assistant("", [ToolCall { id: "call1", name: "echo", arguments_json: "{\"text\":\"hi\"}" }]),
+                usage: Usage { input_tokens: 2, output_tokens: 1 },
+                finish_reason: "tool_calls",
+            }
+        }
+    }
+}
+
+pub layer EchoTestTools: ToolExecutor {
+    fn execute(call: ToolCall, _workspace: str) -> str fails { ToolError } {
+        "{\"echoed\":${call.arguments_json}}"
+    }
+}
+
+pub layer AllowTestPermissions: PermissionBroker {
+    fn authorize(_call: ToolCall, _workspace: str) -> PermissionDecision {
+        PermissionDecision.Allow
+    }
+}
+
+pub layer DenyTestPermissions: PermissionBroker {
+    fn authorize(_call: ToolCall, _workspace: str) -> PermissionDecision {
+        PermissionDecision.Deny { reason: "test denial".clone() }
+    }
+}
+
+test "agent loop executes approved tool then finishes" {
+    provide { ScriptedTestProvider, EchoTestTools, AllowTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent("/repo", "test-model", [ChatMessage.user("go")], AgentRunOptions {}, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        if outcome is .Ok(result) {
+            assert result.turns == 2u64
+            assert result.usage.input_tokens == 5u64
+            assert result.messages.len() == 4u64
+            assert result.messages[2].role == "tool"
+            assert result.messages[3].content == "done"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "agent loop records permission denial as tool output" {
+    provide { ScriptedTestProvider, EchoTestTools, DenyTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent("/repo", "test-model", [ChatMessage.user("go")], AgentRunOptions {}, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        if outcome is .Ok(result) {
+            assert result.turns == 2u64
+            assert result.messages[2].content.contains("permission denied")
+        } else {
+            assert false
+        }
+    }
+}
+
+fn drop_u64_mutex(move m: std.sync.Mutex<u64>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+pub layer FlakyTestProvider: ModelProvider {
+    let attempts: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer drop_u64_mutex(move attempts)
+
+    fn complete(_request: CompletionRequest, _sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        let n = std.sync.Mutex.with<u64, u64>(attempts, |mut count: u64| -> u64 {
+            count += 1u64
+            count
+        })
+        if n == 1u64 {
+            fail ProviderError { message: "temporary provider failure".clone(), status: 500, retryable: true }
+        }
+        CompletionResult {
+            message: ChatMessage.assistant("recovered", []),
+            usage: Usage { input_tokens: 4, output_tokens: 2 },
+            finish_reason: "stop",
+        }
+    }
+}
+
+test "agent retries retryable provider failures and estimates cost" {
+    provide { FlakyTestProvider, EchoTestTools, AllowTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent(
+                "/repo",
+                "test-model",
+                [ChatMessage.user("go")],
+                AgentRunOptions { provider_retries: 2, input_cost_per_million: 10.0, output_cost_per_million: 30.0 },
+                sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+        if outcome is .Ok(result) {
+            assert result.messages[1].content == "recovered"
+            assert result.usage.cost_usd > 0.00009
+            assert result.usage.cost_usd < 0.00011
+        } else {
+            assert false
+        }
+    }
+}
+
+test "agent cooperative cancellation stops before provider execution" {
+    provide { ScriptedTestProvider, EchoTestTools, AllowTestPermissions } {
+        let events = std.sync.Channel.new<AgentEvent>(8u64)
+        let event_sink = events.sink()
+        let cancel_ch = std.sync.Channel.unbounded<u64>()
+        let cancel_sink = cancel_ch.sink()
+        let _ = cancel_sink.send(1u64)
+        std.sync.Sink.release(move cancel_sink)
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent_with_cancel(
+                "/repo",
+                "test-model",
+                [ChatMessage.user("go")],
+                AgentRunOptions {},
+                cancel_ch,
+                1u64,
+                event_sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move event_sink)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move cancel_ch)
+        assert outcome is .Err(AgentError.Cancelled)
+    }
+}
+
+test "agent accepts steered user instructions at safe points" {
+    provide { ScriptedTestProvider, EchoTestTools, AllowTestPermissions } {
+        let events = std.sync.Channel.new<AgentEvent>(16u64)
+        let event_sink = events.sink()
+        let cancel_ch = std.sync.Channel.unbounded<u64>()
+        let steer_ch = std.sync.Channel.unbounded<str>()
+        let steer_sink = steer_ch.sink()
+        let _ = steer_sink.send("also inspect the result".clone())
+        std.sync.Sink.release(move steer_sink)
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent_with_control(
+                "/repo",
+                "test-model",
+                [ChatMessage.user("go")],
+                AgentRunOptions {},
+                cancel_ch,
+                1u64,
+                steer_ch,
+                event_sink,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move event_sink)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move cancel_ch)
+        std.sync.Channel.release(move steer_ch)
+        if outcome is .Ok(result) {
+            assert result.messages.len() == 5u64
+            assert result.messages[1].content == "also inspect the result"
+            assert result.messages[1].role == "user"
+        } else {
+            assert false
+        }
+    }
+}
+
+pub layer CompactTestProvider: ModelProvider {
+    let compaction_calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer drop_u64_mutex(move compaction_calls)
+
+    fn complete(request: CompletionRequest, _sink: std.sync.Sink<AgentEvent>) -> CompletionResult fails { ProviderError } {
+        if request.system_prompt.contains("compact coding-agent") {
+            let _ = std.sync.Mutex.with<u64, u64>(compaction_calls, |mut count: u64| -> u64 {
+                count += 1u64
+                count
+            })
+            return CompletionResult {
+                message: ChatMessage.assistant("SUMMARY: keep task goal and file decisions", []),
+                usage: Usage { input_tokens: 100, output_tokens: 10 },
+                finish_reason: "stop",
+            }
+        }
+        CompletionResult {
+            message: ChatMessage.assistant("finished", []),
+            usage: Usage { input_tokens: 3, output_tokens: 1 },
+            finish_reason: "stop",
+        }
+    }
+}
+
+test "agent compacts oversized context before completion" {
+    provide { CompactTestProvider, EchoTestTools, AllowTestPermissions } {
+        let ch = std.sync.Channel.new<AgentEvent>(64u64)
+        let sink = ch.sink()
+        let filler = "x"
+        for _i in 0..400u64 { filler.push("xxxxxxxxxx") }
+        let messages: Vec<ChatMessage> = [ChatMessage.user("do task"), ChatMessage.assistant(filler, [])]
+        let outcome: std.Result<AgentRunResult, AgentError> = try {
+            .Ok(run_agent("/repo", "test-model", move messages, AgentRunOptions { context_token_limit: 80u64, compaction_target_tokens: 256u64 }, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close(ch)
+        let events = std.sync.Channel.into_vec(move ch)
+        let .Ok(result) = outcome else {
+            assert false
+            return
+        }
+        assert result.messages.len() == 3u64
+        assert result.messages[0].content == "do task"
+        assert result.messages[1].content.contains("Compacted conversation state")
+        let saw_compact = false
+        for event in events {
+            if event is AgentEvent.ContextCompacted { .. } { saw_compact = true }
+        }
+        assert saw_compact
+    }
+}

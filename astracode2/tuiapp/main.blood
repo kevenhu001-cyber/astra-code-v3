@@ -1,0 +1,540 @@
+namespace tuiapp
+
+struct TuiState {
+    input: tui.TextInputState = tui.TextInputState.multiline()
+    messages: Vec<str> = []
+    workspace: str = "."
+    model_id: str = ""
+    running: bool = false
+    stream_open: bool = false
+    tick: u64 = 0
+    scroll: u32 = 0
+    session_id: str = ""
+    history: Vec<core.ChatMessage> = []
+    permission_pending: bool = false
+    permission_tool: str = ""
+    permission_args: str = ""
+    permission_workspace: str = ""
+    permission_mode: str = "default"
+    latest_diff: str = ""
+    input_cost_per_million: f64 = 0.0
+    output_cost_per_million: f64 = 0.0
+    context_window: u64 = 0
+    next_run_id: u64 = 1
+    current_run_id: u64 = 0
+}
+
+struct AgentRequest {
+    prompt: str = ""
+    model_id: str = ""
+    workspace: str = "."
+    session_id: str = ""
+    config_root: str = ""
+    messages: Vec<core.ChatMessage> = []
+    input_cost_per_million: f64 = 0.0
+    output_cost_per_million: f64 = 0.0
+    context_window: u64 = 0
+    run_id: u64 = 0
+}
+
+linear struct PermissionUi {
+    requests: std.sync.Channel<core.PermissionRequest>,
+    response_sink: std.sync.Sink<core.PermissionDecision>,
+}
+
+enum Msg {
+    Stream { text: str }
+    Line { text: str }
+    Done { text: str, input_tokens: u64, output_tokens: u64, cost_usd: f64, messages: Vec<core.ChatMessage> }
+    Failed { text: str }
+    Permission { tool: str, args: str, workspace: str }
+    Diff { text: str }
+    NewSession
+    Quit
+}
+
+priv fn agent_error_text(e: core.AgentError) -> str {
+    match e {
+        core.AgentError.Provider { error } => error.message.clone(),
+        core.AgentError.Tool { error } => error.message.clone(),
+        core.AgentError.Invalid { message } => message.clone(),
+        core.AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+priv fn agent_worker(
+    req_ch: std.sync.Channel<AgentRequest>,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    cancel_ch: std.sync.Channel<u64>,
+    steer_ch: std.sync.Channel<str>,
+) needs { core.ModelProvider, core.ToolExecutor, core.PermissionBroker, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs } {
+    loop {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let events = std.sync.Channel.unbounded<core.AgentEvent>()
+        let event_sink = events.sink()
+        let outcome = scope {
+            let forwarder = fork {
+                let forward_sink = ui_sink.share()
+                let stream = ""
+                loop {
+                    let event = events.recv() catch {
+                        std.sync.ChannelClosed { .. } => break,
+                    }
+                    match event {
+                        core.AgentEvent.TextDelta { text } => {
+                            stream.push(text)
+                            let _ = forward_sink.send(Msg.Stream { text: stream.clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.ToolCallStarted { call } => {
+                            let _ = forward_sink.send(Msg.Line { text: "• tool ${call.name}".clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.ToolCallFinished { call, output, is_error } => {
+                            let mark = if is_error { "✗" } else { "✓" }
+                            let diff_text = core.json_field_or_empty(output, "diff")
+                            if diff_text.is_empty() {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: $output".clone() })
+                            } else {
+                                let _ = forward_sink.send(Msg.Line { text: "$mark ${call.name}: file updated".clone() })
+                                let _ = forward_sink.send(Msg.Diff { text: diff_text })
+                            }
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.PermissionRequested { call } => {
+                            let _ = forward_sink.send(Msg.Line { text: "permission requested: ${call.name}".clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.UserSteered { text } => {
+                            let _ = forward_sink.send(Msg.Line { text: "user instruction added: $text".clone() })
+                            let _ = waker.wake()
+                        },
+                        core.AgentEvent.Error { message } => {
+                            let _ = forward_sink.send(Msg.Line { text: "error: $message".clone() })
+                            let _ = waker.wake()
+                        },
+                        _ => (),
+                    }
+                }
+                std.sync.Sink.release(move forward_sink)
+            }
+            let result: std.Result<core.AgentRunResult, core.AgentError> = try {
+                .Ok(core.run_agent_with_control(req.workspace, req.model_id, req.messages.clone(), core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 16, system_prompt: core.compose_system_prompt(req.workspace, req.config_root, ""), input_cost_per_million: req.input_cost_per_million, output_cost_per_million: req.output_cost_per_million, context_token_limit: (req.context_window * 8u64) / 10u64 }, cancel_ch, req.run_id, steer_ch, event_sink)?)
+            } catch {
+                err => .Err(err),
+            }
+            std.sync.Sink.release(move event_sink)
+            let _ = std.tasks.Task.join(move forwarder)
+            result
+        }
+        std.sync.Channel.close(events)
+        let _ = std.sync.Channel.into_vec(move events)
+        match outcome {
+            .Ok(result) => {
+                let text = if result.messages.len() > 0u64 {
+                    result.messages[result.messages.len() - 1u64].content.clone()
+                } else {
+                    "".clone()
+                }
+                let usage = result.usage
+                let session = core.Session {
+                    id: req.session_id.clone(), workspace: req.workspace.clone(), title: req.prompt.clone(), model: req.model_id.clone(),
+                    messages: result.messages.clone(), total_usage: usage.clone(),
+                }
+                let _ = try { core.save_session_at(req.config_root, session)? } catch { core.StoreError { .. } => () }
+                let _ = ui_sink.send(Msg.Done { text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, cost_usd: usage.cost_usd, messages: result.messages.clone() })
+            },
+            .Err(err) => {
+                let _ = ui_sink.send(Msg.Failed { text: agent_error_text(err) })
+            },
+        }
+        let _ = waker.wake()
+    }
+}
+
+priv fn permission_bridge(
+    requests: std.sync.Channel<core.PermissionRequest>,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    loop {
+        let req = requests.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let _ = ui_sink.send(Msg.Permission { tool: req.call.name.clone(), args: req.call.arguments_json.clone(), workspace: req.workspace.clone() })
+        let _ = waker.wake()
+    }
+}
+
+priv fn send_permission(response_sink: std.sync.Sink<core.PermissionDecision>, move decision: core.PermissionDecision) {
+    let _ = response_sink.try_send(move decision)
+}
+
+priv fn submit_prompt(mut s: TuiState, req_sink: std.sync.Sink<AgentRequest>, steer_sink: std.sync.Sink<str>) needs { std.sys.Env } {
+    let prompt = s.input.text().trim()
+    if prompt.is_empty() { return }
+    if s.running {
+        if prompt == "/new" { return }
+        if steer_sink.try_send(prompt.clone()) is .Ok(_) {
+            s.messages.push("› $prompt")
+            s.input.set_text("")
+        } else {
+            s.messages.push("error: steering queue is unavailable".clone())
+        }
+        return
+    }
+    if prompt == "/new" {
+        s.messages.clear()
+        s.history.clear()
+        s.latest_diff = ""
+        s.input.set_text("")
+        return
+    }
+    s.history.push(core.ChatMessage.user(prompt.clone()))
+    let root = core.config_home()
+    let req = AgentRequest {
+        prompt: prompt.clone(), model_id: s.model_id.clone(), workspace: s.workspace.clone(),
+        session_id: s.session_id.clone(), config_root: root, messages: s.history.clone(), input_cost_per_million: s.input_cost_per_million, output_cost_per_million: s.output_cost_per_million, context_window: s.context_window, run_id: s.next_run_id,
+    }
+    if req_sink.try_send(move req) is .Ok(_) {
+        s.current_run_id = s.next_run_id
+        s.next_run_id += 1u64
+        s.running = true
+        s.stream_open = false
+        s.messages.push("› $prompt")
+        s.input.set_text("")
+    } else {
+        let _ = try { s.history.pop()? } catch { std.NotFound {} => core.ChatMessage.user("") }
+        s.messages.push("error: agent queue is full".clone())
+    }
+}
+
+priv fn draw(mut s: TuiState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.running { s.tick += 1u64 }
+    let status = if s.running {
+        "running ${tui.kit.spinner_glyph(s.tick, tui.kit.SpinnerStyle.Braille)}".clone()
+    } else {
+        s.model_id.clone()
+    }
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+        tui.kit.status_bar(mut v, "status", "Astracode 2.0", status)
+        v.row_keyed("body", width: .Fill, height: .Fill) { v =>
+            v.col_keyed("side", width: .fixed(24), height: .Fill, gap: 1, padding: .all(1), background: th.sunken) { v =>
+                v.text("PROJECT", foreground: th.faint.foreground, bold: true)
+                v.text(s.workspace, foreground: th.text.foreground, wrap: true)
+                v.text("SESSION", foreground: th.faint.foreground, bold: true)
+                v.text("current", foreground: th.quiet.foreground)
+                v.spacer(.fixed(1), .Fill)
+                v.text(if s.running { "enter steer • ctrl+c cancel • ctrl+q quit" } else { "ctrl+q quit" }, foreground: th.faint.foreground)
+            }
+            v.col_keyed("main", width: .Fill, height: .Fill, gap: 0) { v =>
+                v.scroll("conversation", width: .Fill, height: .Fill, gap: 1, padding: .all(1), focusable: true, offset_y: s.scroll) { v =>
+                    if s.messages.len() == 0u64 {
+                        v.text("What should Astracode build?", foreground: th.text.foreground, bold: true)
+                        v.text("Type a coding task. Enter submits; ctrl+q quits.", foreground: th.quiet.foreground, wrap: true)
+                    } else {
+                        for i in 0..s.messages.len() {
+                            let line = s.messages[i]
+                            if line.starts_with("›") {
+                                v.text(line, foreground: th.accent.foreground, bold: true, wrap: true)
+                            } else if line.starts_with("error:") {
+                                v.text(line, foreground: th.danger.foreground, wrap: true)
+                            } else {
+                                v.text(line, foreground: th.text.foreground, wrap: true)
+                            }
+                        }
+                    }
+                }
+                if !s.latest_diff.is_empty() {
+                    v.col_keyed("diff", width: .Fill, height: .fixed(8), gap: 0, padding: .x(1), background: th.sunken) { v =>
+                        v.text("DIFF REVIEW", foreground: th.accent.foreground, bold: true)
+                        let diff_lines = std.text.split(s.latest_diff, "\n")
+                        for i in 0..diff_lines.len() {
+                            let line = diff_lines[i]
+                            if line.starts_with("+") && !line.starts_with("+++") {
+                                v.text(line, foreground: th.ok.foreground, wrap: true)
+                            } else if line.starts_with("-") && !line.starts_with("---") {
+                                v.text(line, foreground: th.danger.foreground, wrap: true)
+                            } else if line.starts_with("@@") {
+                                v.text(line, foreground: th.link.foreground, wrap: true)
+                            } else {
+                                v.text(line, foreground: th.quiet.foreground, wrap: true)
+                            }
+                        }
+                    }
+                }
+                if s.permission_pending {
+                    v.col_keyed("permission", width: .Fill, height: .fixed(5), gap: 0, padding: .x(1), background: th.raised) { v =>
+                        v.text("PERMISSION REQUIRED", foreground: th.warn.foreground, bold: true)
+                        v.text("tool: ${s.permission_tool}", foreground: th.text.foreground, wrap: true)
+                        v.text(s.permission_args, foreground: th.quiet.foreground, wrap: true)
+                        v.text("[y] allow once   [a] always allow   [n] reject", foreground: th.text.foreground, bold: true)
+                    }
+                }
+                v.col_keyed("composer", width: .Fill, height: .fixed(5), padding: .x(1), background: th.raised) { v =>
+                    tui.text_input_themed(mut v, "prompt", mut s.input, "Ask Astracode", border: .Rounded, height: .fixed(3))
+                }
+            }
+        }
+        let hints: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "enter", label: "send" },
+            tui.kit.KeyHint { key: "shift+enter", label: "newline" },
+            tui.kit.KeyHint { key: "/new", label: "clear" },
+            tui.kit.KeyHint { key: "ctrl+c", label: "cancel" },
+            tui.kit.KeyHint { key: "ctrl+q", label: "quit" },
+        ]
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+priv fn on(mut s: TuiState, move msg: Msg) -> tui.Action {
+    match msg {
+        .Stream { text } => {
+            if s.stream_open && s.messages.len() > 0u64 {
+                s.messages[s.messages.len() - 1u64] = "✻ $text"
+            } else {
+                s.messages.push("✻ $text")
+                s.stream_open = true
+            }
+            .Redraw
+        },
+        .Line { text } => { s.messages.push(text); .Redraw },
+        .Done { text, input_tokens, output_tokens, cost_usd, messages } => {
+            s.history = messages.clone()
+            if text.len() > 0u64 {
+                if s.stream_open && s.messages.len() > 0u64 {
+                    s.messages[s.messages.len() - 1u64] = "✻ $text"
+                } else {
+                    s.messages.push("✻ $text")
+                }
+            }
+            if cost_usd > 0.0 {
+                s.messages.push("tokens in=$input_tokens out=$output_tokens cost_usd=$cost_usd".clone())
+            } else {
+                s.messages.push("tokens in=$input_tokens out=$output_tokens".clone())
+            }
+            s.running = false
+            s.stream_open = false
+            .Redraw
+        },
+        .Failed { text } => { s.messages.push("error: $text"); s.running = false; s.stream_open = false; .Redraw },
+        .Diff { text } => { s.latest_diff = text.clone(); .Redraw },
+        .Permission { tool, args, workspace } => {
+            s.permission_pending = true
+            s.permission_tool = tool.clone()
+            s.permission_args = args.clone()
+            s.permission_workspace = workspace.clone()
+            .Redraw
+        },
+        .NewSession => { s.messages.clear(); s.stream_open = false; .Redraw },
+        .Quit => .Quit,
+    }
+}
+
+priv fn on_event(mut s: TuiState, ev: terminal.Event, _rx: [u8], req_sink: std.sync.Sink<AgentRequest>, response_sink: std.sync.Sink<core.PermissionDecision>, cancel_sink: std.sync.Sink<u64>, steer_sink: std.sync.Sink<str>) -> tui.Action needs { std.sys.Env } {
+    if ev is terminal.Event.Key { code, mods, kind } {
+        if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') {
+            if s.permission_pending {
+                send_permission(response_sink, core.PermissionDecision.Deny { reason: "quit before approval".clone() })
+            }
+            return .Quit
+        }
+        if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'c' || code == 'C') {
+            if s.running {
+                let _ = cancel_sink.try_send(s.current_run_id)
+                if s.permission_pending {
+                    send_permission(response_sink, core.PermissionDecision.Deny { reason: "cancelled by user".clone() })
+                    s.permission_pending = false
+                }
+                s.messages.push("cancellation requested; stopping at next safe point".clone())
+                return .Redraw
+            }
+        }
+        if kind != terminal.KEY_RELEASE && s.permission_pending {
+            if code == 'y' || code == 'Y' {
+                send_permission(response_sink, core.PermissionDecision.Allow)
+                s.permission_pending = false
+                s.messages.push("permission allowed once".clone())
+                return .Redraw
+            }
+            if code == 'a' || code == 'A' {
+                send_permission(response_sink, core.PermissionDecision.AllowForSession)
+                s.permission_pending = false
+                s.messages.push("permission allowed for session".clone())
+                return .Redraw
+            }
+            if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+                send_permission(response_sink, core.PermissionDecision.Deny { reason: "rejected by user".clone() })
+                s.permission_pending = false
+                s.messages.push("permission rejected".clone())
+                return .Redraw
+            }
+            return .Redraw
+        }
+        if kind != terminal.KEY_RELEASE {
+            let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+            if action == tui.InputAction.Submit {
+                submit_prompt(mut s, req_sink, steer_sink)
+                return .Redraw
+            }
+            if action == tui.InputAction.Changed || action == tui.InputAction.Cancel { return .Redraw }
+        }
+    }
+    .None
+}
+
+priv fn initial_state() -> TuiState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let workspace = std.path.resolve(".") catch { _ => "." }
+    let model = if !config.default_model.is_empty() {
+        config.default_model.clone()
+    } else if config.models.len() > 0u64 {
+        config.models[0].model.clone()
+    } else {
+        "no model configured".clone()
+    }
+    let input_cost = 0.0
+    let output_cost = 0.0
+    let context_window = 0u64
+    for m in config.models {
+        if m.id == config.default_model || m.model == model {
+            input_cost = m.input_cost_per_million
+            output_cost = m.output_cost_per_million
+            context_window = m.context_window
+        }
+    }
+    let now = std.sys.Clock.now()
+    TuiState { workspace, model_id: model, session_id: "s$now".clone(), permission_mode: config.permission_mode.clone(), input_cost_per_million: input_cost, output_cost_per_million: output_cost, context_window }
+}
+
+priv fn run_tui(mut state: TuiState, move perm: PermissionUi) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let config = tui.RunConfig { title: "Astracode", tick_ms: 80u64 }
+    let rt = tui.Runtime.new<Msg>(100u16, 32u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(64u64)
+    defer std.sync.Channel.release(move inbox)
+    let req_ch = std.sync.Channel.new<AgentRequest>(8u64)
+    let req_sink = req_ch.sink()
+    let cancel_ch = std.sync.Channel.unbounded<u64>()
+    let cancel_sink = cancel_ch.sink()
+    let steer_ch = std.sync.Channel.unbounded<str>()
+    let steer_sink = steer_ch.sink()
+    let ui_sink = inbox.sink()
+    let PermissionUi { requests: perm_requests, response_sink: perm_response_sink } = move perm
+    let status = scope {
+        let worker = fork {
+            agent_worker(req_ch, ui_sink, waker, cancel_ch, steer_ch)
+        }
+        let permission_worker = fork {
+            permission_bridge(perm_requests, ui_sink, waker)
+        }
+        let rc = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            draw,
+            on,
+            { mut s, ev, rx => on_event(mut s, ev, rx, req_sink, perm_response_sink, cancel_sink, steer_sink) },
+        )
+        std.sync.Sink.release(move req_sink)
+        std.sync.Sink.release(move cancel_sink)
+        std.sync.Sink.release(move steer_sink)
+        std.sync.Channel.close(perm_requests)
+        let _ = std.tasks.Task.join(move permission_worker)
+        let _ = std.tasks.Task.join(move worker)
+        std.sync.Sink.release(move ui_sink)
+        std.sync.Sink.release(move perm_response_sink)
+        std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(cancel_ch)
+        std.sync.Channel.close(steer_ch)
+        let _ = std.sync.Channel.into_vec(move req_ch)
+        let _ = std.sync.Channel.into_vec(move cancel_ch)
+        let _ = std.sync.Channel.into_vec(move steer_ch)
+        let _ = std.sync.Channel.into_vec(move perm_requests)
+        rc
+    }
+    if status == 0i32 { 0u8 } else { 1u8 }
+}
+
+priv fn launch_with_router(mut state: TuiState, move config: core.AstraConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let policy = core.PermissionPolicy { mode: state.permission_mode.clone() }
+    let permission_requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let permission_responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let permission_request_sink = permission_requests.sink()
+    let permission_response_sink = permission_responses.sink()
+    let perm = PermissionUi { requests: move permission_requests, response_sink: permission_response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(permission_request_sink, move permission_responses))
+    provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move ends), core.RouterProvider(config) } {
+        run_tui(mut state, move perm)
+    }
+}
+
+priv fn readonly_permission_ui() -> (PermissionUi, std.sync.Shared<std.sync.Mutex<core.PermissionChannelEnds>>) {
+    let requests = std.sync.Channel.unbounded<core.PermissionRequest>()
+    let responses = std.sync.Channel.unbounded<core.PermissionDecision>()
+    let request_sink = requests.sink()
+    let response_sink = responses.sink()
+    let perm = PermissionUi { requests: move requests, response_sink: response_sink }
+    let ends = std.sync.Shared.new_mutex<core.PermissionChannelEnds>(core.PermissionChannelEnds.new(request_sink, move responses))
+    (move perm, move ends)
+}
+
+pub fn main() -> u8 {
+    let http_config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_config), terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+        let state = initial_state()
+        let root = core.config_home()
+        let config = core.load_config_at(root) catch { _ => core.default_config() }
+        let selected: std.Result<(core.ProviderConfig, core.ModelConfig), core.ProviderError> = try {
+            .Ok(core.configured_or_env_model(config)?)
+        } catch {
+            err => .Err(err),
+        }
+        if selected is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            let parts = readonly_permission_ui()
+            provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_tui(mut state, move parts.0)
+            }
+        }
+        let .Ok((provider0, model0)) = selected else { return 2u8 }
+        let provider = core.ProviderConfig {
+            id: provider0.id.clone(), kind: provider0.kind.clone(), base_url: core.provider_base_url(provider0),
+            api_key_env: provider0.api_key_env.clone(), api_key: provider0.api_key.clone(), enabled: provider0.enabled,
+        }
+        let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider)?) } catch { err => .Err(err) }
+        if key_result is .Err(err) {
+            let policy = core.PermissionPolicy { mode: "readonly" }
+            let parts = readonly_permission_ui()
+            provide { core.ConfiguredHostTools(core.config_home(), 0u64), core.ChannelPermissions(policy, move parts.1), core.UnavailableProvider(err.message) } {
+                return run_tui(mut state, move parts.0)
+            }
+        }
+        let .Ok(api_key) = key_result else { return 2u8 }
+        state.model_id = model0.model.clone()
+        state.input_cost_per_million = model0.input_cost_per_million
+        state.output_cost_per_million = model0.output_cost_per_million
+        state.context_window = model0.context_window
+        let routed_config = core.ensure_model_route(move config, provider, model0.clone(), move api_key)
+        let resolved_config = core.resolve_config_api_keys(move routed_config)
+        launch_with_router(mut state, move resolved_config)
+    }
+}
+
+test "tui draw includes brand and composer" {
+    let state = TuiState { model_id: "mock-model" }
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Astracode 2.0")
+    assert app.contains("What should Astracode build?")
+    assert state.input.is_empty()
+}

@@ -1,0 +1,736 @@
+namespace cli
+
+const VERSION: str = "0.1.0";
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn out_ignore(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => () }
+}
+
+fn help_text() -> str {
+    "Astracode 2.0 (Blood rewrite)\n\nUsage:\n  astracode [options] <prompt>\n  astracode -p <prompt> [--model ID] [--cwd DIR] [--always-approve]\n  astracode configure\n  astracode models\n  astracode sessions [--cwd DIR]\n  astracode sessions fork SESSION_ID [NEW_ID] [--cwd DIR]\n  astracode sessions rewind SESSION_ID KEEP_MESSAGES [--cwd DIR]\n  astracode doctor\n  astracode version [--json]\n  astracode completions bash|zsh|fish\n\nCore options:\n  -p, --print <prompt>       Run one autonomous coding prompt\n  -m, --model <id>           Override configured default model\n      --cwd <dir>            Workspace directory\n      --always-approve       Approve host tools without prompting\n      --readonly             Deny write, shell and git tools\n  -h, --help                 Show help\n"
+}
+
+fn arg_value(args: Vec<str>, flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    ""
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn positional_prompt(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let skip = false
+    for i in 0u64..args.len() {
+        if skip {
+            skip = false
+            continue
+        }
+        let a = args[i]
+        if a == "-p" || a == "--print" || a == "-m" || a == "--model" || a == "--cwd" {
+            skip = true
+            continue
+        }
+        if a.starts_with("--") { continue }
+        parts.push(a.clone())
+    }
+    let joined = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { joined.push(" ") }
+        joined.push(parts[i])
+    }
+    joined
+}
+
+fn read_line_prompt(label: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(label)?
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let before = bytes.len()
+        let n = std.sys.Stdio.read_in_max(mut bytes, 1u64)?
+        if n == 0u64 { break }
+        let b = bytes.byte(before)
+        if b == '\n' || b == '\r' {
+            bytes.truncate(before)
+            break
+        }
+    }
+    bytes.into_str() catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn configured_or_env_model(config: core.AstraConfig) -> (core.ProviderConfig, core.ModelConfig) needs { std.sys.Env } fails { core.ProviderError } {
+    if !config.default_model.is_empty() {
+        for m in config.models {
+            if m.id == config.default_model && m.enabled {
+                for p in config.providers {
+                    if p.id == m.provider_id && p.enabled {
+                        return (p.clone(), m.clone())
+                    }
+                }
+            }
+        }
+        fail core.provider_error("default model is not enabled or its provider is missing: ${config.default_model}")
+    }
+    if std.sys.Env.var("OPENAI_API_KEY") is .Some(_) {
+        let p = core.ProviderConfig { id: "openai", kind: "openai", base_url: core.default_base_url("openai"), api_key_env: "OPENAI_API_KEY" }
+        let model_id = std.sys.Env.var("OPENAI_MODEL") ?? "gpt-4o-mini"
+        let m = core.ModelConfig { id: model_id.clone(), provider_id: "openai", model: model_id.clone() }
+        return (p, m)
+    }
+    fail core.provider_error("no model configured; run `astracode configure` or set OPENAI_API_KEY")
+}
+
+fn render_event(event: core.AgentEvent) -> str {
+    match event {
+        core.AgentEvent.TextDelta { text } => text.clone(),
+        core.AgentEvent.ReasoningDelta { .. } => "",
+        core.AgentEvent.ToolCallStarted { call } => "\n[tool] ${call.name}\n",
+        core.AgentEvent.ToolCallFinished { call, is_error, .. } => {
+            if is_error { "\n[tool-error] ${call.name}\n" } else { "" }
+        },
+        core.AgentEvent.PermissionRequested { .. } => "",
+        core.AgentEvent.UsageUpdated { .. } => "",
+        core.AgentEvent.TurnStarted { .. } => "",
+        core.AgentEvent.TurnFinished { .. } => "",
+        core.AgentEvent.Retrying { attempt, .. } => "\n[retrying provider attempt $attempt]\n",
+        core.AgentEvent.UserSteered { text } => "\n[user instruction added] $text\n",
+        core.AgentEvent.ContextCompacted { before_tokens, after_tokens } => "\n[context compacted: $before_tokens → $after_tokens tokens]\n",
+        core.AgentEvent.Done => "\n",
+        core.AgentEvent.Error { message } => "\n[error] $message\n",
+    }
+}
+
+fn agent_error_text(e: core.AgentError) -> str {
+    match e {
+        core.AgentError.Provider { error } => error.message.clone(),
+        core.AgentError.Tool { error } => error.message.clone(),
+        core.AgentError.Invalid { message } => message.clone(),
+        core.AgentError.Cancelled => "cancelled".clone(),
+    }
+}
+
+
+pub layer InteractivePermissions(policy: core.PermissionPolicy): core.PermissionBroker needs { std.sys.Stdio } {
+    let session_allowed: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn authorize(call: core.ToolCall, workspace: str) -> core.PermissionDecision {
+        let already = std.sync.Mutex.with<Vec<str>, bool>(session_allowed, |mut names: Vec<str>| -> bool {
+            let found = false
+            for name in names {
+                if name == call.name { found = true }
+            }
+            found
+        })
+        if already { return core.PermissionDecision.Allow }
+        let base = policy.decision(call)
+        if base != core.PermissionDecision.Ask {
+            return base
+        }
+        let shown = "\n[permission] ${call.name} in $workspace\narguments: ${call.arguments_json}\nAllow once? [y]es / [s]ession / [n]o: "
+        let answer = read_line_prompt(shown) catch { _ => "" }
+        if answer == "y" || answer == "yes" || answer == "a" || answer == "allow" {
+            core.PermissionDecision.Allow
+        } else if answer == "s" || answer == "session" {
+            let _ = std.sync.Mutex.with<Vec<str>, bool>(session_allowed, |mut names: Vec<str>| -> bool {
+                names.push(call.name.clone())
+                true
+            })
+            core.PermissionDecision.AllowForSession
+        } else {
+            core.PermissionDecision.Deny { reason: "denied by user".clone() }
+        }
+    }
+}
+
+fn invoke_agent(prompt: str, model_id: str, workspace: str, input_cost: f64, output_cost: f64, system_prompt: str, context_window: u64, move prior_messages: Vec<core.ChatMessage>, prior_usage: core.Usage) -> std.Result<core.AgentRunResult, core.AgentError>
+    needs { std.sys.Stdio, std.tasks.Tasks, core.ModelProvider, core.ToolExecutor, core.PermissionBroker }
+{
+    let ch = std.sync.Channel.unbounded<core.AgentEvent>()
+    let sink = ch.sink()
+    let outcome: std.Result<core.AgentRunResult, core.AgentError> = scope {
+        let renderer = fork {
+            loop {
+                let event = ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => break,
+                }
+                out_ignore(render_event(event))
+            }
+        }
+        let result: std.Result<core.AgentRunResult, core.AgentError> = try {
+            prior_messages.push(core.ChatMessage.user(prompt))
+            .Ok(core.run_agent(workspace, model_id, move prior_messages, core.AgentRunOptions { tools: core.host_tool_specs(), max_turns: 24, system_prompt: system_prompt.clone(), input_cost_per_million: input_cost, output_cost_per_million: output_cost, context_token_limit: (context_window * 8u64) / 10u64 }, sink)?)
+        } catch {
+            err => .Err(err),
+        }
+        std.sync.Sink.release(move sink)
+        let _ = std.tasks.Task.join(move renderer)
+        result
+    }
+    std.sync.Channel.close(ch)
+    let _ = std.sync.Channel.into_vec(move ch)
+    outcome
+}
+
+fn run_prompt(prompt: str, model_override: str, workspace: str, always_approve: bool, readonly: bool, resume_id: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client }
+{
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let selected: std.Result<(core.ProviderConfig, core.ModelConfig), core.ProviderError> = try {
+        .Ok(configured_or_env_model(config)?)
+    } catch {
+        err => .Err(err),
+    }
+    if selected is .Err(err) {
+        std.sys.Stdio.eprintln("astracode: ${err.message}")
+        return 2u8
+    }
+    let .Ok((provider0, model0)) = selected else { return 2u8 }
+    let model_id = if model_override.is_empty() { model0.model.clone() } else { model_override.clone() }
+    let input_cost = model0.input_cost_per_million
+    let output_cost = model0.output_cost_per_million
+    if !model_override.is_empty() {
+        for m in config.models {
+            if m.id == model_override || m.model == model_override {
+                input_cost = m.input_cost_per_million
+                output_cost = m.output_cost_per_million
+            }
+        }
+    }
+    let key_result: std.Result<str, core.ProviderError> = try { .Ok(core.resolve_api_key(provider0)?) } catch { err => .Err(err) }
+    if key_result is .Err(err) {
+        std.sys.Stdio.eprintln("astracode: ${err.message}")
+        return 2u8
+    }
+    let .Ok(api_key) = key_result else { return 2u8 }
+    let mode = if readonly { "readonly" } else if always_approve { "always-approve" } else { "default" }
+    let policy = core.PermissionPolicy { mode }
+    let routed_config = core.ensure_model_route(move config, provider0, model0.clone(), move api_key)
+    let resolved_config = core.resolve_config_api_keys(move routed_config)
+    let system_prompt = core.compose_system_prompt(workspace, root, "")
+    let prior_messages: Vec<core.ChatMessage> = []
+    let prior_usage = core.Usage {}
+    let resumed_created = ""
+    if !resume_id.is_empty() {
+        let resumed_result: std.Result<core.Session, core.StoreError> = try {
+            .Ok(core.load_session_at(root, workspace, resume_id)?)
+        } catch {
+            err => .Err(err),
+        }
+        if resumed_result is .Err(err) {
+            std.sys.Stdio.eprintln("astracode: could not resume session $resume_id: ${err.message}")
+            return 2u8
+        }
+        let .Ok(resumed) = resumed_result else { return 2u8 }
+        prior_messages = resumed.messages.clone()
+        prior_usage = resumed.total_usage.clone()
+        resumed_created = resumed.created_at.clone()
+    }
+    let outcome: std.Result<core.AgentRunResult, core.AgentError> =
+        provide { core.ConfiguredHostTools(root, 0u64), InteractivePermissions(policy), core.RouterProvider(resolved_config) } {
+            invoke_agent(prompt, model_id, workspace, input_cost, output_cost, system_prompt, model0.context_window, move prior_messages, prior_usage)
+        }
+    match outcome {
+        .Ok(result) => {
+            let now = std.sys.Clock.now()
+            let session = core.Session {
+                id: if resume_id.is_empty() { core.hex64(now) } else { resume_id.clone() },
+                workspace: workspace.clone(),
+                title: prompt.clone(),
+                model: model_id.clone(),
+                created_at: if resumed_created.is_empty() { "$now".clone() } else { resumed_created.clone() },
+                updated_at: "$now",
+                messages: result.messages.clone(),
+                total_usage: core.Usage.add(prior_usage, result.usage),
+            }
+            core.save_session_at(root, session) catch { _ => () }
+            if result.usage.input_tokens + result.usage.output_tokens > 0u64 {
+                if result.usage.cost_usd > 0.0 {
+                    std.sys.Stdio.eprintln("tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens} cost_usd=${result.usage.cost_usd}")
+                } else {
+                    std.sys.Stdio.eprintln("tokens: input=${result.usage.input_tokens} output=${result.usage.output_tokens}")
+                }
+            }
+            0u8
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("astracode: ${agent_error_text(err)}")
+            1u8
+        },
+    }
+}
+
+fn configure_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let kind = read_line_prompt("Provider kind [openai/openai-compatible/anthropic/gemini] (openai): ") catch { _ => "" }
+    let kind = if kind.is_empty() { "openai" } else { kind }
+    let base_default = core.default_base_url(kind)
+    let base = read_line_prompt("Base URL ($base_default): ") catch { _ => "" }
+    let base = if base.is_empty() { base_default } else { base }
+    let env_name = read_line_prompt("API key environment variable (OPENAI_API_KEY): ") catch { _ => "" }
+    let env_name = if env_name.is_empty() { "OPENAI_API_KEY" } else { env_name }
+    let model = read_line_prompt("Model id: ") catch { _ => "" }
+    if model.is_empty() {
+        std.sys.Stdio.eprintln("astracode: model id is required")
+        return 2u8
+    }
+    let provider = core.ProviderConfig { id: kind.clone(), kind: kind.clone(), base_url: base.clone(), api_key_env: env_name.clone() }
+    let model_config = core.ModelConfig { id: model.clone(), provider_id: provider.id.clone(), model: model.clone() }
+    let existing = core.load_config_at(root) catch { _ => core.default_config() }
+    let updated = core.upsert_model(core.upsert_provider(existing, provider), model_config)
+    updated.default_model = model.clone()
+    core.save_config_at(root, updated) catch {
+        err => {
+            std.sys.Stdio.eprintln("astracode: could not save config: ${err.message}")
+            return 1u8
+        },
+    }
+    out_ignore("Saved configuration in ${core.config_path_at(root)}\n")
+    0u8
+}
+
+fn models_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    if config.models.len() == 0u64 {
+        out_ignore("No configured models. Set OPENAI_API_KEY for the environment fallback or run `astracode configure`.\n")
+        return 0u8
+    }
+    for m in config.models {
+        let mark = if m.id == config.default_model { "*" } else { " " }
+        let line = "$mark ${m.id} provider=${m.provider_id} model=${m.model} context=${m.context_window} cost_in=${m.input_cost_per_million} cost_out=${m.output_cost_per_million} enabled=${m.enabled}\n"
+        out_ignore(line)
+    }
+    0u8
+}
+
+
+
+fn save_config_report(root: str, config: core.AstraConfig, success: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    core.save_config_at(root, config) catch {
+        err => {
+            std.sys.Stdio.eprintln("astracode: could not save config: ${err.message}")
+            return 1u8
+        },
+    }
+    out_ignore("$success\n")
+    0u8
+}
+
+fn models_use_command(id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if id.is_empty() {
+        std.sys.Stdio.eprintln("astracode: usage: astracode models use MODEL_ID")
+        return 2u8
+    }
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let found = false
+    for m in config.models {
+        if m.id == id || m.model == id { found = true }
+    }
+    if !found {
+        std.sys.Stdio.eprintln("astracode: unknown model '$id'")
+        return 2u8
+    }
+    config.default_model = id.clone()
+    save_config_report(root, config, "default model: $id")
+}
+
+fn models_remove_command(id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if id.is_empty() {
+        std.sys.Stdio.eprintln("astracode: usage: astracode models remove MODEL_ID")
+        return 2u8
+    }
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let before = config.models.len()
+    let updated = core.remove_model(move config, id)
+    if updated.models.len() == before {
+        std.sys.Stdio.eprintln("astracode: unknown model '$id'")
+        return 2u8
+    }
+    save_config_report(root, updated, "removed model: $id")
+}
+
+fn models_add_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4u64 {
+        std.sys.Stdio.eprintln("astracode: usage: astracode models add PROVIDER_ID BACKEND_MODEL [--id ID] [--name NAME] [--context N] [--input-cost X] [--output-cost X]")
+        return 2u8
+    }
+    let provider_id = args[2]
+    let backend = args[3]
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let provider_exists = false
+    for p in config.providers {
+        if p.id == provider_id { provider_exists = true }
+    }
+    if !provider_exists {
+        std.sys.Stdio.eprintln("astracode: unknown provider '$provider_id' (add it with `astracode providers add`)")
+        return 2u8
+    }
+    let id_value = arg_value(args, "--id")
+    let name = arg_value(args, "--name")
+    let context_text = arg_value(args, "--context")
+    let input_text = arg_value(args, "--input-cost")
+    let output_text = arg_value(args, "--output-cost")
+    let context = if context_text.is_empty() { 0u64 } else { std.num.parse_u64(context_text) catch { _ => 0u64 } }
+    let input_cost = if input_text.is_empty() { 0.0 } else { std.num.parse_f64(input_text) catch { _ => 0.0 } }
+    let output_cost = if output_text.is_empty() { 0.0 } else { std.num.parse_f64(output_text) catch { _ => 0.0 } }
+    let id = if id_value.is_empty() { "$provider_id/$backend" } else { id_value }
+    let model = core.ModelConfig { id: id.clone(), provider_id: provider_id.clone(), model: backend.clone(), display_name: name.clone(), context_window: context, input_cost_per_million: input_cost, output_cost_per_million: output_cost }
+    let updated = core.upsert_model(move config, model)
+    save_config_report(root, updated, "saved model: $id")
+}
+
+fn providers_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    if args.len() == 1u64 {
+        if config.providers.len() == 0u64 {
+            out_ignore("No configured providers.\n")
+            return 0u8
+        }
+        for p in config.providers {
+            out_ignore("${p.id} kind=${p.kind} base_url=${p.base_url} api_key_env=${p.api_key_env} enabled=${p.enabled}\n")
+        }
+        return 0u8
+    }
+    if args[1] == "add" {
+        if args.len() < 6u64 {
+            std.sys.Stdio.eprintln("astracode: usage: astracode providers add ID KIND BASE_URL API_KEY_ENV")
+            return 2u8
+        }
+        let provider = core.ProviderConfig { id: args[2].clone(), kind: args[3].clone(), base_url: args[4].clone(), api_key_env: args[5].clone() }
+        let updated = core.upsert_provider(move config, provider)
+        return save_config_report(root, updated, "saved provider: ${args[2]}")
+    }
+    if args[1] == "remove" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("astracode: usage: astracode providers remove ID")
+            return 2u8
+        }
+        let before = config.providers.len()
+        let updated = core.remove_provider(move config, args[2])
+        if updated.providers.len() == before {
+            std.sys.Stdio.eprintln("astracode: unknown provider '${args[2]}'")
+            return 2u8
+        }
+        return save_config_report(root, updated, "removed provider and its models: ${args[2]}")
+    }
+    std.sys.Stdio.eprintln("astracode: unknown providers subcommand '${args[1]}'")
+    2u8
+}
+
+
+fn inspect_command(workspace: str, json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    let instructions = core.load_project_instructions(workspace, root)
+    let skills = core.discover_skills(workspace, root)
+    let sessions = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    if json {
+        let o = core.jobject()
+        core.jput_str(mut o, "workspace", workspace)
+        core.jput_str(mut o, "config_home", root)
+        core.jput_u64(mut o, "providers", config.providers.len())
+        core.jput_u64(mut o, "models", config.models.len())
+        core.jput_u64(mut o, "sessions", sessions.len())
+        core.jput_u64(mut o, "instruction_files", instructions.files.len())
+        core.jput_u64(mut o, "skills", skills.len())
+        let files = std.buf.new<std.json.Value>()
+        for file in instructions.files { std.buf.push(mut files, core.jstr(file)) }
+        core.jput_value(mut o, "instructions", core.jlist(move files))
+        out_ignore("${core.jencode(core.jdone(move o))}\n")
+    } else {
+        out_ignore("workspace: $workspace\nconfig: $root\nproviders: ${config.providers.len()}\nmodels: ${config.models.len()}\nsessions: ${sessions.len()}\ninstruction files: ${instructions.files.len()}\nskills: ${skills.len()}\n")
+        for file in instructions.files {
+            out_ignore("  instruction: $file\n")
+        }
+        for skill in skills {
+            out_ignore("  skill: ${skill.name} (${skill.scope}) — ${skill.description}\n")
+        }
+    }
+    0u8
+}
+
+fn usage_command(workspace: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let ids = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    let total = core.Usage {}
+    let count = 0u64
+    for id in ids {
+        if (try { core.load_session_at(root, workspace, id)? }) is .Ok(session) {
+            total = core.Usage.add(total, session.total_usage)
+            count += 1u64
+        }
+    }
+    out_ignore("sessions: $count\ntokens: input=${total.input_tokens} output=${total.output_tokens} reasoning=${total.reasoning_tokens} cached_input=${total.cached_input_tokens}\ncost_usd: ${total.cost_usd}\n")
+    0u8
+}
+
+fn export_command(workspace: str, session_id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if session_id.is_empty() {
+        std.sys.Stdio.eprintln("astracode: usage: astracode export SESSION_ID [--cwd DIR]")
+        return 2u8
+    }
+    let root = core.config_home()
+    let session = core.load_session_at(root, workspace, session_id) catch {
+        err => {
+            std.sys.Stdio.eprintln("astracode: could not load session: ${err.message}")
+            return 1u8
+        },
+    }
+    let text = "# Astracode session ${session.id}\n\n- workspace: ${session.workspace}\n- model: ${session.model}\n- created: ${session.created_at}\n- updated: ${session.updated_at}\n\n"
+    for message in session.messages {
+        if message.role == "tool" {
+            text.push("\n## tool result: ${message.name}\n\n```json\n${message.content}\n```\n")
+        } else {
+            text.push("\n## ${message.role}\n\n${message.content}\n")
+        }
+    }
+    out_ignore(text)
+    0u8
+}
+
+fn sync_models_command(provider: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    let key = if provider.is_empty() { "openai" } else { provider }
+    if key != "openai" && key != "anthropic" && key != "google" {
+        std.sys.Stdio.eprintln("astracode: unsupported models.dev provider '$key' (use openai, anthropic or google)")
+        return 2u8
+    }
+    let root = core.config_home()
+    let result = core.sync_modelsdev_catalog_at(root, key) catch {
+        err => {
+            std.sys.Stdio.eprintln("astracode: ${err.message}")
+            return 1u8
+        },
+    }
+    out_ignore("models.dev sync: provider=${result.provider_id} imported=${result.imported} existing=${result.skipped_existing} unsupported=${result.skipped_unsupported}\ncache: ${core.catalog_cache_path_at(root)}\n")
+    0u8
+}
+
+fn sessions_command(workspace: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let root = core.config_home()
+    if args.len() > 2u64 && args[1] == "fork" {
+        let source = core.load_session_at(root, workspace, args[2]) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not load session '${args[2]}': ${err.message}")
+                return 1u8
+            },
+        }
+        let now = std.sys.Clock.now()
+        let new_id = if args.len() > 3u64 && !args[3].starts_with("--") { args[3].clone() } else { core.hex64(now) }
+        let forked = core.Session {
+            id: new_id.clone(),
+            workspace: source.workspace.clone(),
+            title: "${source.title} (fork)",
+            model: source.model.clone(),
+            created_at: "$now",
+            updated_at: "$now",
+            messages: source.messages.clone(),
+            total_usage: source.total_usage.clone(),
+        }
+        core.save_session_at(root, forked) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not save fork: ${err.message}")
+                return 1u8
+            },
+        }
+        out_ignore("$new_id\n")
+        return 0u8
+    }
+    if args.len() > 3u64 && args[1] == "rewind" {
+        let keep = std.num.parse_u64(args[3]) catch {
+            _ => {
+                std.sys.Stdio.eprintln("astracode: rewind message count must be an integer")
+                return 2u8
+            },
+        }
+        let session = core.load_session_at(root, workspace, args[2]) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not load session '${args[2]}': ${err.message}")
+                return 1u8
+            },
+        }
+        if keep > session.messages.len() {
+            std.sys.Stdio.eprintln("astracode: rewind count exceeds session length")
+            return 2u8
+        }
+        let backup_id = "${args[2]}-backup-${std.sys.Clock.now()}"
+        let backup = core.Session {
+            id: backup_id.clone(),
+            workspace: session.workspace.clone(),
+            title: "${session.title} (backup before rewind)",
+            model: session.model.clone(),
+            created_at: session.created_at.clone(),
+            updated_at: session.updated_at.clone(),
+            messages: session.messages.clone(),
+            total_usage: session.total_usage.clone(),
+        }
+        core.save_session_at(root, backup) catch { _ => () }
+        session.messages.truncate(keep)
+        session.updated_at = "${std.sys.Clock.now()}"
+        core.save_session_at(root, session) catch {
+            err => {
+                std.sys.Stdio.eprintln("astracode: could not save rewound session: ${err.message}")
+                return 1u8
+            },
+        }
+        out_ignore("rewound ${args[2]} to $keep messages; backup: $backup_id\n")
+        return 0u8
+    }
+    let ids = core.list_session_ids_at(root, workspace) catch { _ => [] }
+    if ids.len() == 0u64 {
+        out_ignore("No sessions for this workspace.\n")
+        return 0u8
+    }
+    for id in ids {
+        out_ignore("$id\n")
+    }
+    0u8
+}
+
+
+fn mcp_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config = core.load_config_at(root) catch { _ => core.default_config() }
+    if args.len() == 1u64 || args[1] == "list" {
+        let text = core.mcp_servers_json(config)
+        out_ignore("$text
+")
+        return 0u8
+    }
+    if args[1] == "add" && args.len() > 3u64 {
+        let server = core.McpServerConfig {
+            id: args[2].clone(),
+            kind: "http",
+            url: args[3].clone(),
+            token_env: arg_value(args, "--token-env"),
+        }
+        let updated = core.upsert_mcp_server(move config, server)
+        return save_config_report(root, updated, "saved MCP server: ${args[2]}")
+    }
+    if args[1] == "remove" && args.len() > 2u64 {
+        let updated = core.remove_mcp_server(move config, args[2])
+        return save_config_report(root, updated, "removed MCP server: ${args[2]}")
+    }
+    std.sys.Stdio.eprintln("astracode: usage: mcp list | mcp add ID URL [--token-env ENV] | mcp remove ID")
+    2u8
+}
+
+
+fn completions_command(shell: str) -> u8 needs { std.sys.Stdio } {
+    if shell == "bash" {
+        out_ignore("complete -W 'agent inspect doctor configure mcp plugin memory models sessions usage setup share wrap export trace update version completions worktree disk-usage workspace dashboard providers sync-models' astracode\n")
+        return 0u8
+    }
+    if shell == "zsh" {
+        out_ignore("#compdef astracode\n_arguments '1:command:(agent inspect doctor configure mcp plugin memory models sessions usage setup share wrap export trace update version completions worktree disk-usage workspace dashboard providers sync-models)'\n")
+        return 0u8
+    }
+    if shell == "fish" {
+        out_ignore("complete -c astracode -f -a 'agent inspect doctor configure mcp plugin memory models sessions usage setup share wrap export trace update version completions worktree disk-usage workspace dashboard providers sync-models'\n")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("astracode: usage: astracode completions bash|zsh|fish")
+    2u8
+}
+
+fn doctor_command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = core.config_home()
+    let config_path = core.config_path_at(root)
+    let exists = std.sys.Fs.exists(config_path) catch { _ => false }
+    let openai = if std.sys.Env.var("OPENAI_API_KEY") is .Some(_) { "set" } else { "not set" }
+    let text = "Astracode doctor\nversion: $VERSION\nconfig home: $root\nconfig file: $config_path (${exists})\nOPENAI_API_KEY: $openai\n"
+    out_ignore(text)
+    0u8
+}
+
+fn canonical_workspace(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) catch { _ => path.clone() }
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    if args.len() == 0u64 || has_flag(args, "--help") || has_flag(args, "-h") {
+        out_ignore(help_text())
+        return 0u8
+    }
+    let command = args[0]
+    if command == "version" || command == "--version" {
+        if has_flag(args, "--json") {
+            out_ignore("{\"name\":\"astracode\",\"version\":\"$VERSION\",\"language\":\"blood\"}\n")
+        } else {
+            out_ignore("astracode $VERSION\n")
+        }
+        return 0u8
+    }
+    if command == "doctor" { return doctor_command() }
+    if command == "completions" { return completions_command(if args.len() > 1u64 { args[1] } else { "" }) }
+    if command == "inspect" {
+        let cwd = arg_value(args, "--cwd")
+        return inspect_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }), has_flag(args, "--json"))
+    }
+    if command == "usage" {
+        let cwd = arg_value(args, "--cwd")
+        return usage_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }))
+    }
+    if command == "export" {
+        let cwd = arg_value(args, "--cwd")
+        return export_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }), if args.len() > 1u64 { args[1] } else { "" })
+    }
+    if command == "configure" { return configure_command() }
+    if command == "models" {
+        if args.len() > 1u64 && args[1] == "use" { return models_use_command(if args.len() > 2u64 { args[2] } else { "" }) }
+        if args.len() > 1u64 && args[1] == "remove" { return models_remove_command(if args.len() > 2u64 { args[2] } else { "" }) }
+        if args.len() > 1u64 && args[1] == "add" { return models_add_command(args) }
+        return models_command()
+    }
+    if command == "providers" { return providers_command(args) }
+    if command == "mcp" { return mcp_command(args) }
+    if command == "sync-models" {
+        let provider = if args.len() > 1u64 && !args[1].starts_with("--") { args[1] } else { "" }
+        return sync_models_command(provider)
+    }
+    if command == "sessions" {
+        let cwd = arg_value(args, "--cwd")
+        return sessions_command(canonical_workspace(if cwd.is_empty() { "." } else { cwd }), args)
+    }
+    let prompt = if arg_value(args, "-p").is_empty() { arg_value(args, "--print") } else { arg_value(args, "-p") }
+    let prompt = if prompt.is_empty() { positional_prompt(args) } else { prompt }
+    if prompt.is_empty() {
+        std.sys.Stdio.eprintln("astracode: missing prompt (use `astracode-tui` for the terminal interface)")
+        return 2u8
+    }
+    let model = if arg_value(args, "-m").is_empty() { arg_value(args, "--model") } else { arg_value(args, "-m") }
+    let cwd = arg_value(args, "--cwd")
+    run_prompt(
+        prompt,
+        model,
+        canonical_workspace(if cwd.is_empty() { "." } else { cwd }),
+        has_flag(args, "--always-approve") || has_flag(args, "--yolo") || has_flag(args, "--dangerously-skip-permissions"),
+        has_flag(args, "--readonly") || has_flag(args, "--no-write"),
+        arg_value(args, "--resume"),
+    )
+}
+
+pub fn main() -> u8 {
+    let http_config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_config) } {
+        dispatch(std.os.args())
+    }
+}

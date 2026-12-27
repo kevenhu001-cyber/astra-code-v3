@@ -1,0 +1,51 @@
+{
+  "id": "00000303cd3d9c2e",
+  "workspace": "/tmp/tmp.u7hX7oeOWX",
+  "title": "write hello",
+  "model": "mock-model",
+  "created_at": "3314863152174",
+  "updated_at": "3314863152174",
+  "messages": [
+    {
+      "role": "user",
+      "content": "write hello",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": [
+        {
+          "id": "call1",
+          "name": "write_file",
+          "arguments_json": "{\"path\":\"hello.txt\",\"content\":\"hello from integration\"}"
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "{\"ok\":true,\"path\":\"/tmp/tmp.u7hX7oeOWX/hello.txt\"}",
+      "name": "write_file",
+      "tool_call_id": "call1",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "hello done",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    }
+  ],
+  "total_usage": {
+    "input_tokens": 30,
+    "output_tokens": 9,
+    "reasoning_tokens": 0,
+    "cached_input_tokens": 0,
+    "cost_usd": 0.0
+  }
+}

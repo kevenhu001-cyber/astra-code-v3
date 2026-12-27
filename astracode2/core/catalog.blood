@@ -1,0 +1,185 @@
+namespace core
+
+pub struct CatalogImportResult {
+    pub provider_id: str = "",
+    pub imported: u64 = 0,
+    pub skipped_existing: u64 = 0,
+    pub skipped_unsupported: u64 = 0,
+}
+
+fn catalog_provider_spec(catalog_key: str) -> (str, str, str) {
+    if catalog_key == "openai" {
+        ("openai", "openai", "OPENAI_API_KEY")
+    } else if catalog_key == "anthropic" {
+        ("anthropic", "anthropic", "ANTHROPIC_API_KEY")
+    } else if catalog_key == "google" {
+        ("gemini", "gemini", "GEMINI_API_KEY")
+    } else {
+        (catalog_key.clone(), catalog_key.clone(), "")
+    }
+}
+
+fn object_field(v: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+fn object_len(v: view std.json.Value) -> u64 {
+    match v {
+        std.json.Value.Object { keys, .. } => keys.len(),
+        _ => 0u64,
+    }
+}
+
+fn object_key_at(v: view std.json.Value, index: u64) -> str {
+    match v {
+        std.json.Value.Object { keys, .. } => keys[index].clone(),
+        _ => "",
+    }
+}
+
+fn object_value_at(v: view std.json.Value, index: u64) -> Option<view std.json.Value> {
+    match v {
+        std.json.Value.Object { values, .. } => {
+            if index < values.len() { .Some(values[index]) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+fn number_field(v: view std.json.Value, key: str) -> f64 {
+    if object_field(v, key) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+fn bool_field(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if object_field(v, key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+fn str_field(v: view std.json.Value, key: str) -> str {
+    if object_field(v, key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn model_exists(config: AstraConfig, id: str) -> bool {
+    for model in config.models {
+        if model.id == id { return true }
+    }
+    false
+}
+
+fn ensure_catalog_provider(mut config: AstraConfig, catalog_key: str) -> str {
+    let spec = catalog_provider_spec(catalog_key)
+    let provider_id = spec.0
+    for provider in config.providers {
+        if provider.id == provider_id { return provider_id }
+    }
+    config.providers.push(ProviderConfig {
+        id: provider_id.clone(),
+        kind: spec.1.clone(),
+        base_url: default_base_url(spec.1),
+        api_key_env: spec.2.clone(),
+    })
+    provider_id
+}
+
+/// Imports tool-capable, non-deprecated models from a models.dev api.json
+/// document. Existing Astracode model ids are never overwritten, preserving
+/// user customizations across repeated syncs.
+pub fn import_modelsdev_catalog(mut config: AstraConfig, catalog_key: str, text: str) -> CatalogImportResult fails { ToolError } {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail tool_error("models.dev response was not valid JSON", "sync-models"),
+    }
+    let provider_node = object_field(root, catalog_key)
+    if provider_node is .None {
+        fail tool_error("models.dev catalog does not contain provider: $catalog_key", "sync-models")
+    }
+    let .Some(provider_value) = provider_node else { fail tool_error("provider missing", "sync-models") }
+    let models_node = object_field(provider_value, "models")
+    if models_node is .None {
+        fail tool_error("models.dev provider has no models object: $catalog_key", "sync-models")
+    }
+    let .Some(models) = models_node else { fail tool_error("models missing", "sync-models") }
+    let provider_id = ensure_catalog_provider(mut config, catalog_key)
+    let result = CatalogImportResult { provider_id: provider_id.clone() }
+    for i in 0..object_len(models) {
+        if object_value_at(models, i) is .Some(model_value) {
+            let backend_id = str_field(model_value, "id")
+            if backend_id.is_empty() {
+                result.skipped_unsupported += 1u64
+                continue
+            }
+            let tool_capable = bool_field(model_value, "tool_call", false)
+            let deprecated = str_field(model_value, "status") == "deprecated"
+            if !tool_capable || deprecated {
+                result.skipped_unsupported += 1u64
+                continue
+            }
+            let id = "$provider_id/$backend_id"
+            if model_exists(config, id) {
+                result.skipped_existing += 1u64
+                continue
+            }
+            let limit = object_field(model_value, "limit")
+            let cost = object_field(model_value, "cost")
+            let context_window = if limit is .Some(x) { number_field(x, "context").to_u64() } else { 0u64 }
+            let input_cost = if cost is .Some(x) { number_field(x, "input") } else { 0.0 }
+            let output_cost = if cost is .Some(x) { number_field(x, "output") } else { 0.0 }
+            config.models.push(ModelConfig {
+                id,
+                provider_id: provider_id.clone(),
+                model: backend_id,
+                display_name: str_field(model_value, "name"),
+                context_window,
+                input_cost_per_million: input_cost,
+                output_cost_per_million: output_cost,
+                reasoning: bool_field(model_value, "reasoning", false),
+                enabled: true,
+            })
+            result.imported += 1u64
+        }
+    }
+    result
+}
+
+pub fn catalog_cache_path_at(root: str) -> str {
+    std.path.join(root, "modelsdev-api.json")
+}
+
+/// Downloads and imports the live models.dev catalog, caching the exact JSON
+/// document for offline inspection and reproducible troubleshooting.
+pub fn sync_modelsdev_catalog_at(root: str, catalog_key: str) -> CatalogImportResult needs { std.sys.Fs, http.Client } fails { StoreError } {
+    let options = http.RequestOptions { max_response_bytes: .Some(16000000u64) }
+    let response = http.Client.get("https://models.dev/api.json", options) catch {
+        e => fail StoreError { message: "could not download models.dev catalog: $e", path: catalog_cache_path_at(root) },
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail StoreError { message: "models.dev returned HTTP ${response.status}", path: catalog_cache_path_at(root) }
+    }
+    let text = response.text() catch {
+        _ => fail StoreError { message: "models.dev response was not UTF-8", path: catalog_cache_path_at(root) },
+    }
+    std.sys.Fs.make_dir_all(root) catch { e => fail StoreError.io(root, e) }
+    let cache = catalog_cache_path_at(root)
+    std.sys.write_text(cache, text) catch { e => fail StoreError.io(cache, e) }
+    let config = load_config_at(root) catch { _ => default_config() }
+    let imported = import_modelsdev_catalog(mut config, catalog_key, text) catch {
+        e => fail StoreError { message: e.message.clone(), path: cache.clone() },
+    }
+    save_config_at(root, config)?
+    imported
+}
+
+test "modelsdev catalog imports tool-capable models without overwriting" {
+    let config = AstraConfig {}
+    let json = "{\"openai\":{\"id\":\"openai\",\"models\":{\"gpt-test\":{\"id\":\"gpt-test\",\"name\":\"GPT Test\",\"tool_call\":true,\"reasoning\":true,\"limit\":{\"context\":128000},\"cost\":{\"input\":1.5,\"output\":6}},\"bad\":{\"id\":\"bad\",\"tool_call\":false}}}}"
+    let result = import_modelsdev_catalog(mut config, "openai", json)?
+    assert result.imported == 1u64
+    assert config.providers.len() == 1u64
+    assert config.models.len() == 1u64
+    assert config.models[0].id == "openai/gpt-test"
+    assert config.models[0].model == "gpt-test"
+    assert config.models[0].context_window == 128000u64
+    assert config.models[0].input_cost_per_million == 1.5
+    let again = import_modelsdev_catalog(mut config, "openai", json)?
+    assert again.imported == 0u64
+    assert again.skipped_existing == 1u64
+    assert config.models.len() == 1u64
+}

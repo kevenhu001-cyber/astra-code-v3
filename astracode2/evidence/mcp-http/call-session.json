@@ -1,0 +1,51 @@
+{
+  "id": "00000dd06e43ccd1",
+  "workspace": "/tmp/astra-mcp-test",
+  "title": "mcp call test",
+  "model": "mock-model",
+  "created_at": "15188854295761",
+  "updated_at": "15188854295761",
+  "messages": [
+    {
+      "role": "user",
+      "content": "mcp call test",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": [
+        {
+          "id": "call1",
+          "name": "mcp_call_tool",
+          "arguments_json": "{\"server\":\"mock\",\"name\":\"echo\",\"arguments\":{\"text\":\"hello mcp\"}}"
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "{\"content\":[{\"type\":\"text\",\"text\":\"echo:hello mcp\"}],\"isError\":false}",
+      "name": "mcp_call_tool",
+      "tool_call_id": "call1",
+      "tool_calls": []
+    },
+    {
+      "role": "assistant",
+      "content": "hello done",
+      "name": "",
+      "tool_call_id": "",
+      "tool_calls": []
+    }
+  ],
+  "total_usage": {
+    "input_tokens": 30,
+    "output_tokens": 9,
+    "reasoning_tokens": 0,
+    "cached_input_tokens": 0,
+    "cost_usd": 0.0
+  }
+}

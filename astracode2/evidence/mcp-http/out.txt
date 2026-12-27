@@ -1,0 +1,3 @@
+
+[tool] mcp_list_tools
+hello done
