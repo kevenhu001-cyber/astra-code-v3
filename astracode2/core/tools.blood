@@ -580,7 +580,8 @@ pub fn host_tool_specs() -> Vec<ToolSpec> {
 test "workspace paths cannot escape root" {
     let flavor = std.path.host_flavor()
     let root = if std.os.target_os() == 2u8 { "C:\\repo" } else { "/repo" }
-    assert workspace_path(root, "src/main.blood", "test")? == std.path.normalize(std.path.join_in(flavor, root, "src/main.blood"))
+    let expected = if std.os.target_os() == 2u8 { "C:\\repo\\src\\main.blood" } else { "/repo/src/main.blood" }
+    assert workspace_path(root, "src/main.blood", "test")? == expected
     let escaped = try { let _ = workspace_path(root, "../outside", "test")?; false } catch { ToolError { .. } => true }
     assert escaped
 }
