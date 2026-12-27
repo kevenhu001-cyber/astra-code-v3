@@ -142,15 +142,17 @@ jobs:
         working-directory: astracode2
         shell: pwsh
         run: blood test core
-      - name: Build Windows CLI and TUI
+      - name: Build Windows CLI, TUI and desktop
         working-directory: astracode2
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist\windows-x86_64 | Out-Null
           blood check cli
           blood check tuiapp
+          blood check desktop
           blood build cli -o dist\windows-x86_64\astracode.exe
           blood build tuiapp -o dist\windows-x86_64\astracode-tui.exe
+          blood build desktop -o dist\windows-x86_64\astracode-desktop.exe
       - name: Package Windows binaries
         working-directory: astracode2
         shell: pwsh
@@ -158,9 +160,38 @@ jobs:
           Push-Location dist\windows-x86_64
           Get-FileHash astracode.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  astracode.exe" } | Set-Content SHA256SUMS.txt
           Get-FileHash astracode-tui.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  astracode-tui.exe" } | Add-Content SHA256SUMS.txt
-          Compress-Archive astracode.exe,astracode-tui.exe,SHA256SUMS.txt ..\astracode-windows-x86_64.zip -Force
+          Get-FileHash astracode-desktop.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  astracode-desktop.exe" } | Add-Content SHA256SUMS.txt
+          Compress-Archive astracode.exe,astracode-tui.exe,astracode-desktop.exe,SHA256SUMS.txt ..\astracode-windows-x86_64.zip -Force
           Pop-Location
+      - name: Build Windows MSI installer
+        working-directory: astracode2
+        shell: pwsh
+        run: |
+          $wixRoot = Join-Path $env:RUNNER_TEMP "wix3"
+          $zip = Join-Path $env:RUNNER_TEMP "wix3.zip"
+          New-Item -ItemType Directory -Force $wixRoot | Out-Null
+          curl.exe --fail --location --retry 3 -o $zip "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+          Expand-Archive $zip $wixRoot -Force
+          $bin = Join-Path $wixRoot "bin"
+          if (-not (Test-Path (Join-Path $bin "candle.exe"))) {
+            $found = Get-ChildItem -Path $wixRoot -Recurse -Filter "candle.exe" | Select-Object -First 1
+            if (-not $found) { throw "candle.exe not found in the WiX archive" }
+            $bin = $found.DirectoryName
+          }
+          if (-not (Test-Path (Join-Path $bin "light.exe"))) { throw "light.exe not found alongside candle.exe" }
+          $version = "0.1.0"
+          $bindir = Join-Path (Get-Location) "dist\windows-x86_64"
+          $obj = Join-Path $bindir "astracode.wixobj"
+          $msi = Join-Path (Get-Location) "dist\astracode-$version-windows-x86_64.msi"
+          & (Join-Path $bin "candle.exe") -nologo -ext WixUIExtension "-dVersion=$version" "-dBinDir=$bindir" packaging\windows\astracode.wxs -out $obj
+          if ($LASTEXITCODE -ne 0) { throw "candle.exe failed with exit code $LASTEXITCODE" }
+          & (Join-Path $bin "light.exe") -nologo -ext WixUIExtension -out $msi $obj
+          if ($LASTEXITCODE -ne 0) { throw "light.exe failed with exit code $LASTEXITCODE" }
+          Get-FileHash $msi -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $msi -Leaf)" } | Set-Content "$msi.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: astracode-windows-x86_64
-          path: astracode2/dist/astracode-windows-x86_64.zip
+          path: |
+            astracode2/dist/astracode-windows-x86_64.zip
+            astracode2/dist/astracode-*-windows-x86_64.msi
+            astracode2/dist/astracode-*-windows-x86_64.msi.sha256

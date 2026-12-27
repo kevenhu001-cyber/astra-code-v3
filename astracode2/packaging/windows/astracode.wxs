@@ -1,0 +1,72 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product
+    Id='*'
+    Name='Astracode'
+    UpgradeCode='{A79C6B1E-4A10-4E19-93A8-24E96DB9F4E1}'
+    Manufacturer='Astracode'
+    Language='1033'
+    Codepage='1252'
+    Version='$(var.Version)'>
+    <Package
+      Id='*'
+      Keywords='Installer'
+      Description='Astracode - native AI coding agent written in Blood'
+      Manufacturer='Astracode'
+      InstallerVersion='450'
+      Languages='1033'
+      Compressed='yes'
+      InstallScope='perMachine'
+      SummaryCodepage='1252'/>
+    <MajorUpgrade
+      Schedule='afterInstallInitialize'
+      DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+    <Media Id='1' Cabinet='media1.cab' EmbedCab='yes'/>
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder' Name='PFiles'>
+        <Directory Id='APPLICATIONFOLDER' Name='Astracode'>
+          <Directory Id='Bin' Name='bin'>
+            <Component Id='Path' Guid='{F6092D2A-18D1-4F71-A0BD-42A94C74A399}' KeyPath='yes'>
+              <Environment Id='AstracodePath' Name='PATH' Value='[Bin]' Permanent='no' Part='last' Action='set' System='yes'/>
+            </Component>
+            <Component Id='AstracodeCli' Guid='*'>
+              <File Id='AstracodeExe' Name='astracode.exe' DiskId='1' Source='$(var.BinDir)\astracode.exe' KeyPath='yes'/>
+            </Component>
+            <Component Id='AstracodeTui' Guid='*'>
+              <File Id='AstracodeTuiExe' Name='astracode-tui.exe' DiskId='1' Source='$(var.BinDir)\astracode-tui.exe' KeyPath='yes'/>
+            </Component>
+            <Component Id='AstracodeDesktop' Guid='*'>
+              <File Id='AstracodeDesktopExe' Name='astracode-desktop.exe' DiskId='1' Source='$(var.BinDir)\astracode-desktop.exe' KeyPath='yes'/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id='ProgramMenuFolder' Name='ProgramMenuFolder'>
+        <Directory Id='AstracodeMenuFolder' Name='Astracode'/>
+      </Directory>
+    </Directory>
+    <Feature Id='Binaries' Title='Application' Description='Installs the Astracode CLI and TUI.' Level='1' ConfigurableDirectory='APPLICATIONFOLDER' AllowAdvertise='no' Display='expand' Absent='disallow'>
+      <ComponentRef Id='AstracodeCli'/>
+      <ComponentRef Id='AstracodeTui'/>
+      <ComponentRef Id='AstracodeDesktop'/>
+      <Feature Id='Environment' Title='PATH Environment Variable' Description='Add Astracode to the system PATH.' Level='1' Absent='allow'>
+        <ComponentRef Id='Path'/>
+      </Feature>
+      <Feature Id='Shortcuts' Title='Start Menu Shortcut' Description='Create a Start Menu shortcut for Astracode.' Level='1' Absent='allow'>
+        <ComponentRef Id='StartMenuShortcut'/>
+      </Feature>
+    </Feature>
+    <Component Id='StartMenuShortcut' Guid='{F4F9F07A-4C59-46DD-97B7-5D8AF92AD859}' Directory='AstracodeMenuFolder'>
+      <Shortcut Id='AstracodeShortcut' Name='Astracode' Description='Astracode - native AI coding agent' Target='[Bin]astracode-desktop.exe' WorkingDirectory='APPLICATIONFOLDER'/>
+      <RemoveFolder Id='RemoveAstracodeMenuFolder' Directory='AstracodeMenuFolder' On='uninstall'/>
+      <RegistryValue Root='HKCU' Key='Software\Astracode' Name='installed' Type='integer' Value='1' KeyPath='yes'/>
+    </Component>
+    <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
+    <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER'/>
+    <UI>
+      <UIRef Id='WixUI_FeatureTree'/>
+      <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='CustomizeDlg' Order='99'>1</Publish>
+      <Publish Dialog='CustomizeDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='99'>1</Publish>
+    </UI>
+  </Product>
+</Wix>
