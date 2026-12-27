@@ -188,7 +188,7 @@ jobs:
           $bindir = Join-Path (Get-Location) "dist\windows-x86_64"
           $obj = Join-Path $bindir "astracode.wixobj"
           $msi = Join-Path (Get-Location) "dist\astracode-$version-windows-x86_64.msi"
-          & (Join-Path $bin "candle.exe") -nologo -ext WixUIExtension "-dVersion=$version" "-dBinDir=$bindir" packaging\windows\astracode.wxs -out $obj
+          & (Join-Path $bin "candle.exe") -nologo -arch x64 -ext WixUIExtension "-dVersion=$version" "-dBinDir=$bindir" packaging\windows\astracode.wxs -out $obj
           if ($LASTEXITCODE -ne 0) { throw "candle.exe failed with exit code $LASTEXITCODE" }
           & (Join-Path $bin "light.exe") -nologo -ext WixUIExtension -out $msi $obj
           if ($LASTEXITCODE -ne 0) { throw "light.exe failed with exit code $LASTEXITCODE" }
