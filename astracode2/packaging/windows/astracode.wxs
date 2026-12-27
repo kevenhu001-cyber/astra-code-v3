@@ -26,16 +26,16 @@
       <Directory Id='ProgramFiles64Folder' Name='PFiles'>
         <Directory Id='APPLICATIONFOLDER' Name='Astracode'>
           <Directory Id='Bin' Name='bin'>
-            <Component Id='Path' Guid='{F6092D2A-18D1-4F71-A0BD-42A94C74A399}' KeyPath='yes'>
+            <Component Id='Path' Guid='{F6092D2A-18D1-4F71-A0BD-42A94C74A399}' KeyPath='yes' Win64='yes'>
               <Environment Id='AstracodePath' Name='PATH' Value='[Bin]' Permanent='no' Part='last' Action='set' System='yes'/>
             </Component>
-            <Component Id='AstracodeCli' Guid='*'>
+            <Component Id='AstracodeCli' Guid='*' Win64='yes'>
               <File Id='AstracodeExe' Name='astracode.exe' DiskId='1' Source='$(var.BinDir)\astracode.exe' KeyPath='yes'/>
             </Component>
-            <Component Id='AstracodeTui' Guid='*'>
+            <Component Id='AstracodeTui' Guid='*' Win64='yes'>
               <File Id='AstracodeTuiExe' Name='astracode-tui.exe' DiskId='1' Source='$(var.BinDir)\astracode-tui.exe' KeyPath='yes'/>
             </Component>
-            <Component Id='AstracodeDesktop' Guid='*'>
+            <Component Id='AstracodeDesktop' Guid='*' Win64='yes'>
               <File Id='AstracodeDesktopExe' Name='astracode-desktop.exe' DiskId='1' Source='$(var.BinDir)\astracode-desktop.exe' KeyPath='yes'/>
             </Component>
           </Directory>

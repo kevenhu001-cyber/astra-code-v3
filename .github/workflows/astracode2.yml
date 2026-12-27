@@ -23,7 +23,12 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libegl-dev libgles2-mesa-dev unzip curl
+          sudo apt-get install -y curl gnupg libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libegl-dev libgles2-mesa-dev unzip
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm19.list
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+          sudo ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
@@ -51,7 +56,7 @@ jobs:
               *) args="$args '$(printf "%s" "$a" | sed "s/'/'\\''/g")'" ;;
             esac
           done
-          eval "exec clang -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib $args"
+          eval "exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib $args"
           SH
           chmod +x "$HOME/wgpu-cc"
       - name: Fetch pinned Blood packages
